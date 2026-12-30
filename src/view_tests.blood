@@ -1,0 +1,764 @@
+/// Drives the real window's drawing with pointer and key events, without a screen.
+namespace transfuse.app
+
+priv struct Rig { s: App, w: ui.Scene<Msg>, sh: ui.FakeShell }
+
+/// Holds the messages an event gives, to pass on once it is over.
+priv struct Said { app: App, msgs: Vec<Msg> = [] }
+
+priv fn rig() -> Rig needs { std.sys.Fs } {
+    let r = Rig { s: App.start("/box"), w: ui.Scene.open<Msg>(2048, 1180.0, 740.0), sh: ui.FakeShell {} }
+    r.w.prefer(.Instant)
+    r.frame()
+    r
+}
+
+priv fn Rig.frame(mut r: Rig) { let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, draw) }
+
+priv fn Rig.does(mut r: Rig, ev: ui.Input) needs { std.sys.Fs } {
+    let said: Said = Said { app: std.mem.replace(mut r.s, App {}) }
+    r.w.input_with(mut said, ev, { a, mut v => draw(a.app, mut v) }, { mut a, move msg, move cmds =>
+        a.msgs.push(move msg)
+        move cmds
+    })
+    r.s = move said.app
+    for msg in move said.msgs { tell(mut r.s, move msg) }
+    r.w.invalidate()
+    r.frame()
+}
+
+priv fn Rig.click(mut r: Rig, x: f32, y: f32) needs { std.sys.Fs } {
+    r.does(.Move { x, y })
+    r.does(.Down { x, y })
+    r.does(.Up { x, y })
+}
+
+/// Opens a tab of the request. Where it is depends on the system.
+priv fn Rig.tab(mut r: Rig, key: str) needs { std.sys.Fs } {
+    r.does(.Activate { id: ui.key("root").child("main").child("panes").child("ask").child("bar").child(key) })
+}
+
+priv fn Rig.type_text(mut r: Rig, text: str) needs { std.sys.Fs } { r.does(.Commit { text: text.clone() }) }
+
+test "the mouse and the keyboard work every part of the window" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        r.click(600.0, 66.0)
+        r.type_text("a.test/x")
+        assert r.s.url == "a.test/x"
+
+        // Pick POST from the menu.
+        r.click(300.0, 66.0)
+        assert r.s.menu == .Some(.Method)
+        r.does(.Activate { id: pick_id(.Method).child("menu").index(1).child("item") })
+        assert r.s.menu is .None && r.s.request().method == "POST"
+        r.click(300.0, 66.0)
+        assert r.s.menu is .Some(_)
+        r.does(.Key { key: .Escape })
+        assert r.s.menu is .None
+        r.click(300.0, 66.0)
+        r.click(100.0, 600.0)
+        assert r.s.menu is .None
+
+        // The arrow keys and Return pick too, and stop at the ends.
+        r.click(300.0, 66.0)
+        r.does(.Key { key: .Down })
+        r.does(.Key { key: .Down })
+        assert r.s.menu is .Some(_) && r.s.mark == 3 && r.s.request().method == "POST"
+        r.does(.Key { key: .Enter })
+        assert r.s.menu is .None && !r.s.sending && r.s.request().method == "PATCH"
+        r.click(300.0, 66.0)
+        for _ in 0..9 { r.does(.Key { key: .Up }) }
+        assert r.s.mark == 0
+        r.does(.Key { key: .Down })
+        r.does(.Key { key: .Enter })
+        assert r.s.request().method == "POST" && r.s.url == "a.test/x"
+
+        // Type two headers and a body.
+        r.click(400.0, 400.0)
+        r.type_text("X-Token: abc")
+        r.does(.Key { key: .Enter })
+        r.type_text("Accept: a/b")
+        assert r.s.headers.text == "X-Token: abc\nAccept: a/b"
+        r.tab("body")
+        assert r.s.ask is .Body
+        r.click(400.0, 400.0)
+        r.type_text("[1]")
+        assert r.s.body.text == "[1]" && r.s.headers.text.len() == 24
+
+        // Command-Return sends from inside an editor and adds nothing to it.
+        r.does(.Key { key: .Enter, mods: ui.Mods { cmd: true } })
+        assert r.s.sending && r.s.body.text == "[1]"
+        r.click(1123.0, 66.0)
+        assert !r.s.sending
+        r.click(1123.0, 66.0)
+        assert r.s.sending
+        r.s.arrived(sample())
+        r.w.invalidate()
+        r.frame()
+
+        // Drag over the reply's first two lines and copy them.
+        r.does(.Down { x: 680.0, y: 150.0 })
+        r.does(.Move { x: 1170.0, y: 168.0 })
+        r.does(.Up { x: 1170.0, y: 168.0 })
+        r.does(.Move { x: 700.0, y: 300.0 })
+        assert r.s.reply.selected() == "{\n  \"a\": 1"
+        r.does(.Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+        assert r.s.copied == .Some("{\n  \"a\": 1")
+
+        // Pasting goes to the pane that asked.
+        r.click(400.0, 400.0)
+        r.does(.Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } })
+        let cmds = ui.Cmds.new<Msg>()
+        r.s.paste("\r\nok", mut cmds)
+        assert r.s.body.text == "[1]\nok"
+
+        // Open a saved request, then delete it with two clicks.
+        r.click(70.0, SIDE_TOP + 16.0)
+        assert r.s.url == "" && r.s.saved.len() == 1
+        r.click(116.0, SIDE_TOP + 94.0)
+        assert r.s.url == "a.test/x" && r.s.body.text == "[1]\nok"
+        r.click(965.0, 26.0)
+        assert r.s.sure
+        r.click(940.0, 26.0)
+        assert r.s.saved.is_empty()
+    }
+}
+
+test "an import brings its environments, and one of them is used" {
+    provide { std.sys.MemFs } {
+        transfuse.old_shop()?
+        transfuse.put("/shop/environments/Prod.bru", "vars {\n  host: https://prod\n}\n")?
+        let r = rig()
+        r.s.import_file("/shop/bruno.json")
+        assert r.s.reply.text.starts_with("Imported 2 requests into the Shop folder.\nNew environments: Local, Prod.\nLocal is in use.")
+        r.w.invalidate()
+        r.frame()
+
+        // Switch to the other one with the mouse.
+        r.click(1090.0, 26.0)
+        assert r.s.menu == .Some(.Env)
+        r.does(.Activate { id: pick_id(.Env).child("menu").index(2).child("item") })
+        assert r.s.env == "Prod" && transfuse.chosen_env("/box") == "Prod" && r.s.menu is .None
+
+        // The folder is open. Close it and open it again.
+        assert lines(r.s).len() == 3
+        r.click(100.0, SIDE_TOP + 94.0)
+        assert lines(r.s).len() == 1
+        r.click(100.0, SIDE_TOP + 94.0)
+        r.click(100.0, SIDE_TOP + 94.0 + 29.0)
+        assert r.s.name == "Shop/Form"
+        r.click(209.0, SIDE_TOP + 94.0)
+        assert r.s.name == "Shop/" && r.s.open is .None && r.s.unfolded == ["Shop"]
+
+        // Search, and open what is found.
+        r.click(100.0, SIDE_TOP + 52.0)
+        r.type_text("get")
+        assert lines(r.s).len() == 3
+        r.click(100.0, SIDE_TOP + 94.0 + 58.0)
+        assert r.s.name == "Shop/People/Get"
+
+        // Edit the environment, its name and then the folder's values.
+        r.tab("vars")
+        assert r.s.ask is .Vars && r.s.on_env()
+        r.click(400.0, 400.0)
+        r.does(.Key { key: .End, mods: ui.Mods { cmd: true } })
+        r.type_text("n=1")
+        assert r.s.vars.text.contains("n=1") && r.s.vars_dirty
+        r.click(500.0, 156.0)
+        r.type_text("X")
+        tell(mut r.s, .Autosave)
+        assert r.s.env.contains("X") && r.s.envs.len() == 2
+        r.click(300.0, 156.0)
+        assert r.s.menu == .Some(.Scope)
+        r.does(.Key { key: .Down })
+        r.does(.Key { key: .Enter })
+        assert r.s.vars_at == "Shop/variables.env" && r.s.vars.text == "v=v1\n"
+    }
+}
+
+test "a long reply draws only what is in view, and scrolls" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        let long = "["
+        for i in 0..20000u64 { long.push("{\"id\":$i,\"é\":\"日本\"},") }
+        long.push("0]")
+        r.s.arrived(transfuse.Reply { status: 200, body: std.bytes.of_str(long) })
+        r.w.invalidate()
+        r.frame()
+        assert r.s.reply.starts.len() == 80003
+        assert r.w.slab.v.decl.len() < 1000
+        r.does(.Wheel { x: 900.0, y: 400.0, dy: 500.0, precise: true })
+        assert r.s.reply.top == 500.0
+        r.does(.Wheel { x: 900.0, y: 400.0, dy: 99999999.0, precise: true })
+        r.does(.Down { x: 900.0, y: 730.0 })
+        assert r.s.reply.row_of(r.s.reply.caret) == 80002
+    }
+}
+
+test "a menu with many options stays short" {
+    provide { std.sys.MemFs } {
+        for i in 10..60u64 { transfuse.replace_file("/box/E$i.env", "a=1")? }
+        let r = rig()
+        r.click(1090.0, 26.0)
+        for _ in 0..30 { r.does(.Key { key: .Down }) }
+        r.does(.Key { key: .Enter })
+        assert r.s.env == "E39"
+        r.click(1090.0, 26.0)
+        r.does(.Key { key: .End })
+        r.does(.Key { key: .Enter })
+        assert r.s.env == "Environment"
+    }
+}
+
+test "the Auth tab writes the sign-in into the headers" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        r.s.headers = transfuse.Code.of("A: b", "headers", true)
+        r.tab("auth")
+        assert r.s.ask is .Auth
+        r.click(400.0, 156.0)
+        assert r.s.menu == .Some(.Auth)
+        r.does(.Activate { id: pick_id(.Auth).child("menu").index(2).child("item") })
+        assert r.s.headers.text == "Authorization: Basic :\nA: b"
+        r.click(500.0, 192.0)
+        r.type_text("ann ")
+        r.click(500.0, 228.0)
+        r.type_text("p w")
+        assert r.s.headers.text == "Authorization: Basic ann :p w\nA: b"
+        // Another kind with a name and a password keeps them.
+        tell(mut r.s, .Choose(.Auth, 3))
+        assert r.s.headers.text == "Authorization: Digest ann :p w\nA: b"
+        tell(mut r.s, .Choose(.Auth, 6))
+        r.w.invalidate()
+        r.frame()
+        r.click(400.0, 192.0)
+        assert r.s.menu == .Some(.Grant)
+        r.does(.Key { key: .Down })
+        r.does(.Key { key: .Enter })
+        r.click(500.0, 228.0)
+        r.type_text("t.test/a b")
+        assert r.s.headers.text == "Authorization: OAuth2 grant=authorization_code token_url=\"t.test/a b\"\nA: b"
+        tell(mut r.s, .Choose(.Auth, 0))
+        assert r.s.headers.text == "A: b"
+        r.s.headers = transfuse.Code.of("Authorization: Token x", "headers", true)
+        r.w.invalidate()
+        r.frame()
+        assert r.s.options(.Auth) == (["No sign-in", "Bearer token", "Basic", "Digest", "NTLM", "AWS signature", "OAuth 2.0", "Set in Headers"], 7)
+    }
+}
+
+test "the Query and Body tables change the address and the body" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        r.s.url = "a.test?a=1"
+        r.tab("query")
+        assert r.s.ask is .Query
+        // The empty row adds one, and typing goes on in it.
+        r.click(320.0, 190.0)
+        r.type_text("b c")
+        r.type_text("d")
+        assert r.s.url == "a.test?a=1&b%20cd="
+        r.click(480.0, 190.0)
+        r.type_text("&")
+        assert r.s.url == "a.test?a=1&b%20cd=%26"
+        r.click(252.0, 156.0)
+        assert r.s.url == "a.test?b%20cd=%26" && r.s.headers.text == "# query: a=1\n# query order: -+"
+        r.click(252.0, 156.0)
+        assert r.s.url == "a.test?a=1&b%20cd=%26" && r.s.headers.text == ""
+        r.click(608.0, 190.0)
+        assert r.s.url == "a.test?a=1"
+
+        // The text comes back when the body stops being a form.
+        r.s.body = transfuse.Code.of("{\"a\": 1}", "json", true)
+        r.s.headers = transfuse.Code.of("Content-Type: text/x", "headers", true)
+        r.tab("body")
+        assert r.s.ask is .Body
+        r.click(400.0, 156.0)
+        assert r.s.menu == .Some(.Shape)
+        r.does(.Activate { id: pick_id(.Shape).child("menu").index(2).child("item") })
+        assert r.s.request().shape() == .Parts && r.s.body.text == ""
+        r.click(320.0, 196.0)
+        r.type_text("n")
+        assert r.s.body.text == "n="
+        tell(mut r.s, .PickFile(.Row(1)))
+        r.s.wants = r.s.choosing
+        r.s.picked("/a/b.png")
+        assert r.s.body.text == "n=\nfile=@/a/b.png"
+        r.w.invalidate()
+        r.frame()
+        r.click(480.0, 230.0)
+        assert r.s.choosing == .Some(.Row(1))
+        tell(mut r.s, .Choose(.Shape, 0))
+        assert r.s.body.text == "{\"a\": 1}" && r.s.headers.text == "Content-Type: text/x"
+        tell(mut r.s, .Choose(.Shape, 3))
+        r.w.invalidate()
+        r.frame()
+        r.click(400.0, 190.0)
+        assert r.s.choosing == .Some(.Body)
+        // A file for a request that is no longer open goes nowhere.
+        r.s.wants = .Some(.Body)
+        tell(mut r.s, .New)
+        r.s.picked("/a/b.png")
+        assert r.s.body.text == ""
+    }
+}
+
+test "a pasted curl command becomes a new request" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        r.click(600.0, 66.0)
+        r.type_text("a.test/old")
+        tell(mut r.s, .Save)
+        r.does(.Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+        let clip = "curl a.test/new \\\n -H 'A: b' -k -d 'x\ny'"
+        r.type_text(ui.field_single_line(clip))
+        r.s.take_curl(clip)
+        assert r.s.url == "http://a.test/new" && r.s.body.text == "x\ny" && r.s.open is .None && r.s.imported
+        assert r.s.saved.len() == 1 && r.s.saved[0].request.url == "a.test/old"
+        r.w.invalidate()
+        r.frame()
+        tell(mut r.s, .CopyCurl)
+        assert r.s.copied is .Some(text) && text.starts_with("curl 'http://a.test/new' \\\n  -H 'A: b'")
+        // Typing one doesn't.
+        tell(mut r.s, .New)
+        for t in ["c", "cu", "cur", "curl", "curl ", "curl a"] { tell(mut r.s, .Url(t.clone())) }
+        assert r.s.curled is .None && r.s.url == "curl a"
+    }
+}
+
+test "a folder is run with two clicks, and a click opens a request" {
+    provide { std.sys.MemFs } {
+        for name in ["A/one", "A/B/two", "Other", "AB/no"] { transfuse.save("/box", name, transfuse.Request { url: "{{x}}/${transfuse.split_name(name).1}" })? }
+        let r = rig()
+        r.click(178.0, SIDE_TOP + 94.0)
+        assert r.s.run.dir == "A" && r.s.run.steps.len() == 2 && !r.s.run.on && !r.s.sending
+        r.click(1088.0, 159.0)
+        assert r.s.run.on
+        r.s.step()
+        assert r.s.run.at == 1 && r.s.run.steps[0].name == "A/B/two" && r.s.run.steps[0].error == "{{x}} has no value"
+        // Looking at a request doesn't stop the run.
+        r.w.invalidate()
+        r.frame()
+        r.click(900.0, 200.0)
+        assert r.s.open is .Some(i) && r.s.saved[i].name == "A/B/two" && r.s.run.on
+        let _ = try std.sys.Fs.write("/box/variables.env", std.bytes.of_str("x=a.test\n"))
+        r.s.step()
+        assert r.s.sending && r.s.outbox is .Some(q) && q.url == "a.test/one"
+        r.s.arrived(transfuse.Reply { status: 200, micros: 5 })
+        assert !r.s.run.on && !r.s.sending && r.s.run.at == 2 && r.s.run.steps[1].status == 200 && r.s.result is .None
+        // Sending one request shows its reply again.
+        tell(mut r.s, .Send)
+        assert r.s.run.dir == "" && r.s.sending
+        tell(mut r.s, .Run("A"))
+        tell(mut r.s, .StartRun)
+        r.s.step()
+        tell(mut r.s, .Cancel)
+        assert !r.s.run.on && !r.s.sending && r.s.outbox is .None
+        r.w.invalidate()
+        r.frame()
+    }
+}
+
+test "a WebSocket is typed, opened, used and closed in the window" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let r = rig()
+        r.click(600.0, 66.0)
+        r.type_text("wss://a.test/live")
+        // It has no method to pick, and connects instead of being sent.
+        r.click(300.0, 66.0)
+        assert r.s.menu is .None && r.s.request().method == "GET"
+        r.click(1120.0, 66.0)
+        let sent = std.mem.replace(mut r.s.outbox, .None)
+        assert r.s.sending && sent is .Some(q) && q.url == "wss://a.test/live"
+        r.s.sending = false
+        r.s.talk.line = .Opening
+        r.s.imported = true
+        r.s.reply = transfuse.Code { lang: "log", editable: false, follow: true }
+        r.s.heard(.Opened("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket"))
+        r.w.invalidate()
+        r.frame()
+        assert r.s.ask is .Body && r.s.reply_head.text.ends_with("Upgrade: websocket")
+        // A message goes out with the button and with the keys. Escape doesn't close anything.
+        r.click(400.0, 300.0)
+        r.type_text("{\"a\": 1}")
+        r.click(580.0, 156.0)
+        r.does(.Key { key: .Enter, mods: ui.Mods { cmd: true } })
+        r.does(.Key { key: .Escape })
+        assert r.s.talk.say == ["{\"a\": 1}", "{\"a\": 1}"] && r.s.talk.line is .Open && !r.s.sending
+        // The messages stay at the end, until the user scrolls up.
+        for i in 0..100 { r.s.heard(.Text("line $i")) }
+        r.w.invalidate()
+        r.frame()
+        assert r.s.reply.follow && r.s.talk.came == 100
+        r.does(.Move { x: 900.0, y: 400.0 })
+        r.does(.Wheel { x: 900.0, y: 400.0, dx: 0.0, dy: -300.0 })
+        let top = r.s.reply.top
+        r.s.heard(.Binary([1u8, 255u8]))
+        assert !r.s.reply.follow && top > 500.0 && r.s.reply.top == top && r.s.reply.text.ends_with("< 2 B of data: 01 ff")
+        r.does(.Wheel { x: 900.0, y: 400.0, dx: 0.0, dy: 9000.0 })
+        assert r.s.reply.follow
+        r.click(1120.0, 66.0)
+        assert r.s.talk.line is .Closing
+        r.s.heard(.Closed("Closed"))
+        assert r.s.talk.line is .Off && r.s.reply.text.ends_with("   Closed")
+        tell(mut r.s, .Save)
+        assert r.s.saved[0].request.to_file() == "GET wss://a.test/live\n\n{\"a\": 1}"
+        // A run leaves it out.
+        r.s.saved[0].name = "F/a"
+        assert transfuse.in_folder(r.s.saved, "F").is_empty()
+    }
+}
+
+test "the history, the settings and the top of the window work with the mouse" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        for url in ["a.test/x", "b.test/y"] { r.s.past.push(transfuse.Sent.of("", transfuse.Request { url: url.clone() })) }
+        r.click(40.0, 740.0 - 24.0)
+        assert r.s.on_past
+        // The newest is the first, under its day.
+        r.click(116.0, SIDE_TOP + 117.0)
+        assert r.s.url == "b.test/y" && r.s.open is .None
+        r.click(100.0, SIDE_TOP + 52.0)
+        r.type_text("a.test")
+        r.click(116.0, SIDE_TOP + 117.0)
+        assert r.s.url == "a.test/x"
+        r.click(40.0, 740.0 - 24.0)
+        assert !r.s.on_past && r.s.find == ""
+
+        r.click(190.0, 740.0 - 24.0)
+        assert r.s.settings
+        r.does(.Key { key: .Escape })
+        assert !r.s.settings
+        r.does(.Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } })
+        assert r.s.settings
+        r.does(.Activate { id: ui.key("root").child("settings").child("history").child("control").child("clear") })
+        r.does(.Activate { id: ui.key("root").child("settings").child("updates").child("control").child("switch") })
+        assert r.s.past.is_empty() && r.s.keep_past && r.s.looked == "off"
+
+        // Only the empty parts of the top of a Mac window can be double-clicked. Elsewhere the app has no title bar.
+        if !transfuse.MAC { return }
+        assert on_bar(r.s, 120.0, 20.0, 1180.0) && on_bar(r.s, 700.0, 20.0, 1180.0) && !on_bar(r.s, 120.0, 56.0, 1180.0)
+        tell(mut r.s, .Settings)
+        assert on_bar(r.s, 120.0, 20.0, 1180.0) && !on_bar(r.s, 300.0, 20.0, 1180.0) && !on_bar(r.s, 1000.0, 20.0, 1180.0)
+        assert on_bar(r.s, 600.0, 20.0, 1180.0)
+        // A long name takes all of the row.
+        r.s.name = std.text.repeat("n", 80)
+        assert !on_bar(r.s, 600.0, 20.0, 1180.0)
+    }
+}
+
+test "the settings scroll in the smallest window" {
+    provide { std.sys.MemFs } {
+        let r = Rig { s: App.start("/box"), w: ui.Scene.open<Msg>(2048, 820.0, 460.0), sh: ui.FakeShell {} }
+        r.w.prefer(.Instant)
+        tell(mut r.s, .Settings)
+        r.frame()
+        r.does(.Move { x: 600.0, y: 300.0 })
+        r.does(.Wheel { x: 600.0, y: 300.0, dy: 5000.0, precise: true })
+        // Check now is in the last row, so it is just above the bottom.
+        r.click(740.0, 428.0)
+        assert r.s.check is .Asking && r.s.settings
+        r.does(.Wheel { x: 600.0, y: 300.0, dy: -5000.0, precise: true })
+        r.click(765.0, 56.0)
+        assert !r.s.settings
+        tell(mut r.s, .Settings)
+        r.w.invalidate()
+        r.frame()
+        // The row is below what the smallest window shows at first.
+        r.does(.Wheel { x: 600.0, y: 300.0, dy: 150.0, precise: true })
+        r.does(.Activate { id: ui.key("root").child("settings").child("cookies").child("control").child("switch") })
+        assert r.s.cookies is .None && transfuse.cookies_in("/box") is .None
+    }
+}
+
+test "a client certificate is set up in the settings" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        tell(mut r.s, .Settings)
+        r.w.invalidate()
+        r.frame()
+        let certs = ui.key("root").child("settings").child("certs")
+        r.does(.Activate { id: certs.child("about").child("control").child("add") })
+        assert r.s.certs.len() == 1
+        tell(mut r.s, .Cert { i: 0, cert: .Some(transfuse.Cert { host: "a.test", pass: "p" }) })
+        r.w.invalidate()
+        r.frame()
+        r.does(.Activate { id: certs.index(0).child("file").child("choose") })
+        assert r.s.choosing == .Some(.Cert(0))
+        r.s.wants = r.s.choosing
+        r.s.picked("/c/a.p12")
+        assert transfuse.certs_in("/box") == [transfuse.Cert { host: "a.test", file: "/c/a.p12", pass: "p" }]
+        r.w.invalidate()
+        r.frame()
+        r.does(.Activate { id: certs.index(0).child("drop") })
+        assert r.s.certs.is_empty() && transfuse.certs_in("/box").is_empty()
+        r.s.picked("/c/b.p12")
+        assert r.s.certs.is_empty()
+    }
+}
+
+test "what to save from a reply is typed in the Variables tab" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        r.s.url = "a.test"
+        r.tab("vars")
+        assert r.s.ask is .Vars
+        // The rules are at the bottom, and the empty one adds another.
+        r.click(320.0, 720.0)
+        r.type_text("to")
+        r.type_text("ken")
+        r.click(500.0, 686.0)
+        r.type_text("a.b")
+        assert r.s.headers.text == "# @set token = a.b"
+        r.click(320.0, 720.0)
+        r.type_text("n")
+        tell(mut r.s, .Send)
+        r.s.arrived(sample())
+        r.w.invalidate()
+        r.frame()
+        assert r.s.carry.miss.len() == 2
+        r.click(400.0, 300.0)
+        r.type_text("x=1")
+        assert r.s.vars.text == "x=1"
+        r.click(608.0, 652.0)
+        assert r.s.headers.text == "# @set n = "
+        tell(mut r.s, .New)
+        assert r.s.carry.miss.is_empty()
+    }
+}
+
+test "a folder runs once for each row of a file" {
+    provide { std.sys.MemFs } {
+        transfuse.save("/box", "A/1", transfuse.Request { url: "a.test/{{id}}", headers: "# @set t = t" })?
+        transfuse.save("/box", "A/2", transfuse.Request { url: "a.test/{{id}}/{{t}}" })?
+        transfuse.replace_file("/d.csv", "id,name\n7,x\n8,y\n9,z\n")?
+        let r = rig()
+        tell(mut r.s, .Run("A"))
+        r.w.invalidate()
+        r.frame()
+        // The file is chosen under the line that says what is sent.
+        r.click(900.0, 196.0)
+        assert r.s.choosing == .Some(.Data)
+        r.s.wants = .Some(.Data)
+        // Opening a request in the meantime changes nothing.
+        tell(mut r.s, .Open(0))
+        r.s.picked("/nope.csv")
+        assert r.s.run.trouble.starts_with("The file isn't there")
+        tell(mut r.s, .StartRun)
+        assert !r.s.run.on
+        r.s.picked("/d.csv")
+        assert r.s.run.trouble == "" && r.s.run.rows.len() == 3 && !r.s.run.on
+        r.w.invalidate()
+        r.frame()
+        r.click(1088.0, 159.0)
+        assert r.s.run.on
+        let urls: Vec<str> = []
+        for i in 0..6u64 {
+            r.s.step()
+            if r.s.outbox is .Some(q) { urls.push(q.url.clone()) }
+            assert r.s.now_past is .None
+            // The second row gets no value to save, and the third one fails.
+            r.s.arrived(transfuse.Reply { status: if i == 5 { 500 } else { 200 }, body: std.bytes.of_str(if i == 2 { "{}" } else { "{\"t\":\"v$i\"}" }) })
+            r.w.invalidate()
+            r.frame()
+            if i == 2 { r.s.step(); assert !r.s.sending }
+            if i == 2 { break }
+        }
+        // The value of the row before isn't used, so the last request of this row isn't sent.
+        assert urls == ["a.test/7", "a.test/7/v0", "a.test/8"] && r.s.run.sent == 4 && r.s.run.row == 2
+        r.s.step()
+        r.s.arrived(transfuse.Reply { status: 200, body: std.bytes.of_str("{\"t\":1}") })
+        r.s.step()
+        r.s.arrived(transfuse.Reply { status: 500 })
+        assert !r.s.run.on && r.s.run.sent == 6 && r.s.run.bad == 3
+        assert r.s.run.log.text == "Row 1: 2 sent\nRow 2: 2 of 2 failed\n    200  GET  A/1  {{t}} wasn't saved. The reply has no value at t.\n    Error  GET  A/2  {{t}} has no value\nRow 3: 1 of 2 failed\n    500  GET  A/2"
+        // The values of the rows are gone. A new run starts at the first row.
+        assert r.s.carry.vals.is_empty()
+        r.w.invalidate()
+        r.frame()
+        r.click(1066.0, 159.0)
+        assert r.s.run.on && r.s.run.row == 0 && r.s.run.sent == 0 && r.s.run.log.text == ""
+        tell(mut r.s, .Cancel)
+        tell(mut r.s, .DropData)
+        assert r.s.run.rows.is_empty() && r.s.run.file == ""
+    }
+}
+
+test "a run with many rows draws only what is in view" {
+    provide { std.sys.MemFs } {
+        transfuse.save("/box", "A/1", transfuse.Request { url: "{{x}}" })?
+        transfuse.replace_file("/d.csv", "id\n${std.text.repeat("7\n", transfuse.ROWS_MAX)}")?
+        let r = rig()
+        tell(mut r.s, .Run("A"))
+        r.s.wants = .Some(.Data)
+        r.s.picked("/d.csv")
+        tell(mut r.s, .StartRun)
+        for _ in 0..transfuse.ROWS_MAX { r.s.step() }
+        assert !r.s.run.on && r.s.run.bad == transfuse.ROWS_MAX && r.s.run.log.starts.len() == transfuse.ROWS_MAX * 2
+        r.w.invalidate()
+        r.frame()
+        assert r.w.slab.v.decl.len() < 1000
+        r.does(.Wheel { x: 900.0, y: 400.0, dy: -500.0, precise: true })
+        assert r.s.run.log.top > 1000.0 && !r.s.run.log.follow
+    }
+}
+
+test "a GraphQL query and its variables have a pane each" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        r.s.url = "a.test/graphql"
+        r.tab("body")
+        r.click(400.0, 156.0)
+        r.does(.Activate { id: pick_id(.Shape).child("menu").index(4).child("item") })
+        assert r.s.request().shape() == .Graph && r.s.request().method == "POST"
+        r.click(400.0, 300.0)
+        r.type_text("query A { a }")
+        r.click(400.0, 640.0)
+        r.type_text("{\"id\": ")
+        assert r.s.query.text == "query A { a }" && r.s.body.text == "{\"query\": \"query A { a }\", \"variables\": {\"id\":}"
+        tell(mut r.s, .Send)
+        assert !r.s.sending && r.s.result is .Some(got) && got.error.starts_with("The GraphQL variables aren't")
+        r.type_text("1}")
+        // With a second operation, a menu says which one is sent.
+        r.click(400.0, 300.0)
+        r.does(.Key { key: .Enter })
+        r.type_text("query B { b }")
+        r.w.invalidate()
+        r.frame()
+        r.click(560.0, 156.0)
+        assert r.s.menu == .Some(.Op) && r.s.options(.Op) == (["A", "B"], 0)
+        r.does(.Key { key: .Down })
+        r.does(.Key { key: .Enter })
+        assert r.s.body.text.contains("\"operationName\": \"B\"")
+        // Command-Return sends from both panes.
+        r.click(400.0, 640.0)
+        r.does(.Key { key: .Enter, mods: ui.Mods { cmd: true } })
+        assert r.s.sending && r.s.outbox is .Some(q) && q.body.ends_with("\"variables\": {\"id\": 1}}")
+        r.s.arrived(sample())
+        tell(mut r.s, .CopyCurl)
+        assert r.s.copied is .Some(text) && text.contains("operationName") && !text.contains("@graphql")
+
+        // It opens the same again, from its file and from the history.
+        let again = App.start("/box")
+        tell(mut again, .Open(0))
+        assert again.query.text == "query A { a }\nquery B { b }" && again.query_vars.text == "{\"id\": 1}" && again.graph().op == "B"
+        again.past.push(transfuse.Sent.of("", again.request()))
+        tell(mut again, .New)
+        assert again.query.text == ""
+        again.saved = []
+        tell(mut again, .Again(0))
+        assert again.query_vars.text == "{\"id\": 1}"
+        // Without its line in the headers it is text, and as text it stays what it was.
+        tell(mut again, .Choose(.Shape, 0))
+        assert again.request().shape() == .Text && again.body.text.starts_with("{\"query\"") && !again.headers.text.contains("@graphql")
+        tell(mut again, .Choose(.Shape, 4))
+        assert again.query.text.starts_with("query A") && again.graph().op == "B"
+    }
+}
+
+test "checks are typed in their tab, and show how the reply was" {
+    provide { std.sys.MemFs } {
+        transfuse.save("/box", "R/1", transfuse.Request { url: "a.test", headers: "# @check status is 418\n# @check a exists" })?
+        let r = rig()
+        r.s.url = "a.test"
+        r.w.invalidate()
+        r.frame()
+        r.tab("checks")
+        assert r.s.ask is .Checks
+        r.click(400.0, 190.0)
+        r.type_text("status is 200")
+        r.click(400.0, 224.0)
+        r.type_text("nope exists")
+        assert r.s.headers.text == "# @check status is 200\n# @check nope exists"
+        tell(mut r.s, .Send)
+        r.s.arrived(sample())
+        r.w.invalidate()
+        r.frame()
+        assert r.s.carry.miss == ["Check failed: nope exists. It isn't there."] && r.s.carry.checks[0].why == ""
+        r.click(614.0, 224.0)
+        assert r.s.headers.text == "# @check status is 200"
+        tell(mut r.s, .Send)
+        r.s.arrived(sample())
+        assert r.s.carry.passed() == "1 check passed"
+        // In a run, a check can say that an error is right.
+        tell(mut r.s, .Run("R"))
+        tell(mut r.s, .StartRun)
+        r.s.step()
+        r.s.arrived(transfuse.Reply { status: 418, body: std.bytes.of_str("{\"a\": 1}") })
+        assert r.s.run.bad == 0 && r.s.run.steps[0].well
+        tell(mut r.s, .StartRun)
+        r.s.step()
+        r.s.arrived(transfuse.Reply { status: 200, body: std.bytes.of_str("{\"a\": 1}") })
+        assert r.s.run.bad == 1 && r.s.run.steps[0].error == "Check failed: status is 418. It is 200."
+    }
+}
+
+test "someone without requests sees how to start" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        let welcome = ui.key("root").child("main").child("panes").child("answer").child("welcome")
+        assert r.s.is_new()
+        r.does(.Activate { id: welcome.child("import").child("action") })
+        assert r.s.choosing == .Some(.Import)
+        r.does(.Activate { id: welcome.child("curl").child("action") })
+        assert r.s.curling
+        r.s.paste_curl("hello")
+        assert !r.s.curling && r.s.no_curl && r.s.is_new()
+        r.w.invalidate()
+        r.frame()
+        r.s.paste_curl("curl https://a.test/x \\\n  -H 'A: b'")
+        assert !r.s.no_curl && !r.s.is_new() && r.s.url == "https://a.test/x" && r.s.headers.text == "A: b"
+        // It is gone as soon as there is an address, and for good once something is saved.
+        tell(mut r.s, .New)
+        assert r.s.is_new() == r.s.saved.is_empty()
+        tell(mut r.s, .Url("b.test"))
+        assert !r.s.is_new()
+        transfuse.save("/box", "One", transfuse.Request { url: "a.test" })?
+        assert !App.start("/box").is_new()
+    }
+}
+
+test "zoom and text size work with the keys and in the settings" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        let cmd = ui.Mods { cmd: true }
+        r.does(.Key { key: .Char { ch: '=' }, mods: cmd })
+        r.does(.Key { key: .Char { ch: '+' }, mods: ui.Mods { cmd: true, shift: true } })
+        assert r.s.sizes.zoom == 125 && transfuse.sizes_in("/box").zoom == 125
+        r.does(.Key { key: .Char { ch: '-' }, mods: cmd })
+        assert r.s.sizes.zoom == 110
+        // Also while someone types in the body.
+        r.tab("body")
+        r.click(400.0, 300.0)
+        r.does(.Key { key: .Char { ch: '0' }, mods: cmd })
+        assert r.s.sizes.zoom == 100
+        tell(mut r.s, .Settings)
+        r.w.invalidate()
+        r.frame()
+        let all = ui.key("root").child("settings")
+        r.does(.Activate { id: all.child("zoom").child("control").child("sizer").child("more") })
+        r.does(.Activate { id: all.child("text").child("control").child("sizer").child("more") })
+        assert transfuse.sizes_in("/box") == transfuse.Sizes { zoom: 110, text: 140 }
+        r.does(.Activate { id: all.child("backup").child("control").child("save") })
+        assert r.s.choosing == .Some(.Backup)
+        r.does(.Activate { id: all.child("backup").child("control").child("restore") })
+        assert r.s.choosing == .Some(.Restore)
+    }
+}
+
+test "a click finds its line in larger text" {
+    provide { std.sys.MemFs } {
+        let r = rig()
+        r.s.sizes.text = 180
+        r.tab("body")
+        r.s.body = transfuse.Code.of("a\nb\nc\nd", "", true)
+        r.w.invalidate()
+        r.frame()
+        // Lines are 26 points high now, below the bars and the space above the first.
+        let lh = line_h(r.s.mono())
+        assert lh == 26.0
+        r.click(290.0, TOP_H + BAR_H * 2.0 + transfuse.PAD + lh * 2.5)
+        assert r.s.body.caret == 4 || r.s.body.caret == 5
+    }
+}

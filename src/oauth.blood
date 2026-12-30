@@ -1,0 +1,383 @@
+/// Getting a token with OAuth 2.0, and keeping it until it runs out.
+namespace transfuse
+
+/// `until` is in seconds since 1970. A token that says nothing about its end is kept for an hour.
+priv struct Token { key: str, until: i64, access: str, refresh: str }
+
+/// Only this user can read it, where the system knows such a thing.
+priv const TOKENS: str = ".tokens"
+pub const CALLBACK: str = "http://localhost:8425/callback"
+priv const BROWSER_MS: u64 = 300_000
+priv const PAGE: str = "<!doctype html><meta charset=utf-8><title>Transfuse</title><body style=\"font:16px system-ui;margin:20vh auto;text-align:center\">You can close this tab and go back to Transfuse."
+
+/// What tells one sign-in from another. It has no secrets that can be read back.
+priv fn token_key(pairs: Vec<Pair>) -> str {
+    let all: Vec<str> = []
+    for p in pairs { if p.name != "callback" && p.name != "prefix" && p.name != "add_to" { all.push("${p.name}=${p.value}") } }
+    all.sort()
+    url_base64(std.crypto.sha256(std.bytes.of_str(std.text.join(all, "\n"))))
+}
+
+priv fn url_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+priv fn tokens_in(folder: str) -> Vec<Token> needs { std.sys.Fs } {
+    let out: Vec<Token> = []
+    let read: Option<str> = try std.sys.Fs.read_text(std.path.join(folder, TOKENS))
+    for line in (read ?? "").lines() {
+        let w = line.split(" ")
+        if w.len() < 3 { continue }
+        let until: Option<i64> = try std.num.parse_i64(w[1])
+        out.push(Token { key: w[0].clone(), until: until ?? 0, access: w[2].clone(), refresh: if w.len() > 3 { w[3].clone() } else { "" } })
+    }
+    out
+}
+
+/// Puts a token in place of the one with the same key, or only takes that one out.
+priv fn keep_token(folder: str, key: str, new: Option<Token>) needs { std.sys.Fs } {
+    let out = ""
+    for t in tokens_in(folder) { if t.key != key { out.push("${t.key} ${t.until} ${t.access} ${t.refresh}\n") } }
+    if new is .Some(t) { out.push("$key ${t.until} ${t.access} ${t.refresh}\n") }
+    let path = std.path.join(folder, TOKENS)
+    let _ = try std.sys.Fs.remove(path)
+    if out.is_empty() { return }
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    // If it can't be kept, the next request signs in again.
+    let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)
+    if move made is .Some(fd) {
+        let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(out))
+        let _ = try std.sys.Fs.close(move fd)
+    }
+}
+
+/// Forgets the token of a request's sign-in, so the next request gets a new one.
+pub fn sign_out(folder: str, r: Request) needs { std.sys.Fs } {
+    let (kind, pairs) = sign_in_of(r.headers)
+    if kind == .OAuth { keep_token(folder, token_key(pairs), .None) }
+}
+
+/// The server refused the token, so the next request gets a new one.
+pub fn expire_token(folder: str, r: Request) needs { std.sys.Fs } {
+    let (kind, pairs) = sign_in_of(r.headers)
+    if kind != .OAuth { return }
+    let key = token_key(pairs)
+    for t in tokens_in(folder) {
+        if t.key == key { keep_token(folder, key, .Some(Token { key: key.clone(), until: 0, access: t.access.clone(), refresh: t.refresh.clone() })) }
+    }
+}
+
+/// The settings and the refresh token of a sign-in that has to happen first.
+/// `way` is how to get there, which `route_config` says.
+pub struct Wanted { pairs: Vec<Pair>, refresh: str, way: Result<str, str> }
+
+/// The request with its token in place, or what is needed to get one.
+pub fn signed(folder: str, r: Request, now: i64) -> (Request, Option<Wanted>) needs { std.sys.Fs } {
+    let (kind, pairs) = sign_in_of(r.headers)
+    if kind != .OAuth { return (r.clone(), .None) }
+    let key = token_key(pairs)
+    for t in tokens_in(folder) {
+        if t.key != key { continue }
+        // One that is about to run out could do so on the way.
+        if t.until <= now + 20 { return (r.clone(), .Some(Wanted { pairs, refresh: t.refresh.clone(), way: route_config(folder, Request { url: value_in(pairs, "token_url") }) })) }
+        let out = r.clone()
+        if value_in(pairs, "add_to") == "query" {
+            out.headers = with_sign_in(r.headers, .None, [])
+            let mark = if r.url.contains("?") { "&" } else { "?" }
+            let hash = r.url.find("#") ?? r.url.len()
+            out.url = "${r.url[0..hash]}${mark}access_token=${escaped(t.access)}${r.url[hash..r.url.len()]}"
+        } else {
+            let prefix = value_in(pairs, "prefix").trim().clone()
+            let lines: Vec<str> = ["Authorization: ${if prefix.is_empty() { "Bearer" } else { prefix }} ${t.access}"]
+            for line in r.headers.lines() { if sign_line(line) is .None { lines.push(line.clone()) } }
+            out.headers = std.text.join(lines, "\n")
+        }
+        return (out, .None)
+    }
+    (r.clone(), .Some(Wanted { pairs, refresh: "", way: route_config(folder, Request { url: value_in(pairs, "token_url") }) }))
+}
+
+/// A sign-in that is on its way.
+pub linear struct SignIn {
+    pairs: Vec<Pair>
+    /// The page to open in the browser, once.
+    page: str
+    wire: Option<Wire>
+    /// The refresh token was sent, so a refusal means signing in from the start.
+    renewing: bool
+    refresh: str
+    gate: Option<std.os.Fd>
+    guest: Option<std.os.Fd>
+    guest_ms: u64
+    began_ms: u64
+    state: str
+    verifier: str
+    callback: str
+    /// What went wrong before there was anything to wait for.
+    trouble: str
+    way: str
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn random_text() -> str needs { std.sys.Random } {
+    let got: Option<Vec<u8>> = try std.sys.Random.bytes(32)
+    if got is .Some(bytes) { url_base64(bytes) } else { "" }
+}
+
+/// Starts a sign-in. Without `browser`, one that needs the user is refused.
+pub fn SignIn.open(want: Wanted, browser: bool) -> SignIn needs { Keys, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let s = SignIn {
+        pairs: want.pairs.clone(), page: "", wire: .None, renewing: false, refresh: want.refresh.clone(), gate: .None, guest: .None, guest_ms: 0
+        began_ms: now_ms(), state: "", verifier: "", callback: "", trouble: "", way: ""
+    }
+    let way: Result<str, str> = match want.way { .Ok(text) => with_key(text), .Err(why) => .Err(why.clone()) }
+    match way { .Ok(text) => s.way = text, .Err(why) => { s.trouble = why; return s } }
+    if !want.refresh.is_empty() {
+        s.renewing = true
+        s.ask([Pair { name: "grant_type", value: "refresh_token" }, Pair { name: "refresh_token", value: want.refresh.clone() }])
+        s.renewing = s.trouble.is_empty()
+        if s.renewing { return s }
+        s.trouble = ""
+    }
+    s.begin(browser)
+    s
+}
+
+priv fn SignIn.begin(mut s: SignIn, browser: bool) needs { std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let scope = Pair { name: "scope", value: value_in(s.pairs, "scope") }
+    let grant = grant_of(s.pairs)
+    if grant != 1 {
+        let form: Vec<Pair> = [Pair { name: "grant_type", value: grant_name(grant) }]
+        if grant == 2 { for name in ["username", "password"] { form.push(Pair { name: name.clone(), value: value_in(s.pairs, name) }) } }
+        form.push(scope)
+        s.ask(form)
+        return
+    }
+    if !browser { s.trouble = "The user has to sign in first. Ask them to send this request in the Transfuse window."; return }
+    let page = value_in(s.pairs, "auth_url")
+    // Only a web page may open. An imported file could name anything.
+    if !low(page).starts_with("https://") && !low(page).starts_with("http://") { s.trouble = "The sign-in address has to start with https://"; return }
+    s.callback = value_in(s.pairs, "callback")
+    if s.callback.is_empty() { s.callback = CALLBACK }
+    let .Some(port) = port_of(s.callback) else {
+        s.trouble = "The callback has to be on this computer, such as $CALLBACK. Allow that address in your app's settings at the sign-in service."
+        return
+    }
+    let gate: Option<std.os.Fd> = try std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, std.sys.ListenOptions {})
+    let .Some(gate) = move gate else { s.trouble = "Port $port is in use, so the browser can't come back here. Close the other program or change the callback."; return }
+    let _ = try std.sys.Net.set_nonblocking(gate, true)
+    if std.mem.replace(mut s.gate, .Some(move gate)) is .Some(old) { close_quietly(move old) }
+    s.state = random_text()
+    s.verifier = random_text()
+    if s.verifier.is_empty() { s.trouble = "Could not start the sign-in"; return }
+    let form: Vec<Pair> = [
+        Pair { name: "response_type", value: "code" }, Pair { name: "client_id", value: value_in(s.pairs, "client_id") }
+        Pair { name: "redirect_uri", value: s.callback.clone() }, scope, Pair { name: "state", value: s.state.clone() }
+        Pair { name: "code_challenge", value: url_base64(std.crypto.sha256(std.bytes.of_str(s.verifier))) }, Pair { name: "code_challenge_method", value: "S256" }
+    ]
+    for p in s.extras() { form.push(p.clone()) }
+    s.page = "$page${if page.contains("?") { "&" } else { "?" }}${form_text(form)}"
+}
+
+/// Settings that this app doesn't know, such as `audience`, go to the service as they are.
+priv fn SignIn.extras(s: SignIn) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for p in s.pairs {
+        match p.name {
+            "grant" | "token_url" | "auth_url" | "client_id" | "client_secret" | "client_auth" | "scope" | "username" | "password" | "callback" | "prefix" | "add_to" => {}
+            _ => out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn form_text(pairs: Vec<Pair>) -> str {
+    let out = ""
+    for p in pairs {
+        if p.value.is_empty() { continue }
+        if !out.is_empty() { out.push("&") }
+        std.enc.push_percent(mut out, p.name, .Component)
+        out.push("=")
+        std.enc.push_percent(mut out, p.value, .Component)
+    }
+    out
+}
+
+/// Asks the service for a token.
+priv fn SignIn.ask(mut s: SignIn, form: Vec<Pair>) needs { std.sys.Process } {
+    let form = form.clone()
+    let headers = "Accept: application/json\nContent-Type: application/x-www-form-urlencoded"
+    let id = value_in(s.pairs, "client_id")
+    let secret = value_in(s.pairs, "client_secret")
+    if secret.is_empty() || value_in(s.pairs, "client_auth") == "body" {
+        form.push(Pair { name: "client_id", value: id })
+        form.push(Pair { name: "client_secret", value: secret })
+    } else {
+        headers.push("\nAuthorization: Basic ${basic("$id:$secret")}")
+    }
+    for p in s.extras() { form.push(p.clone()) }
+    let r = Request { method: "POST", url: value_in(s.pairs, "token_url"), headers, body: form_text(form) }
+    if r.address().is_empty() { s.trouble = "The sign-in has no token address"; return }
+    match try Wire.start_with(r, s.way) {
+        .Ok(w) => { if std.mem.replace(mut s.wire, .Some(move w)) is .Some(old) { Wire.drop(move old) } }
+        .Err(_) => s.trouble = "Could not start curl"
+    }
+}
+
+/// The port of an address on this computer.
+priv fn port_of(url: str) -> Option<u16> {
+    if !url.starts_with("http://") { return .None }
+    let rest = url[7..url.len()].clone()
+    let host = host_of(rest)
+    if host != "localhost" && host != "127.0.0.1" { return .None }
+    let end = rest.find("/") ?? rest.len()
+    if end == host.len() { return .Some(80) }
+    let port: Option<u64> = try std.num.parse_u64(rest[host.len() + 1..end])
+    if port is .Some(n) && n > 0 && n < 65536 { .Some(n.to_u16()) } else { .None }
+}
+
+/// Goes on with a sign-in without waiting. Gives the token, or says why there is none.
+pub fn SignIn.pump(mut s: SignIn, folder: str, browser: bool) -> Option<Result<(), str>> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if !s.trouble.is_empty() { return .Some(.Err(s.trouble.clone())) }
+    if std.mem.replace(mut s.wire, .None) is .Some(w) {
+        if !w.pump() {
+            if std.mem.replace(mut s.wire, .Some(move w)) is .Some(old) { Wire.drop(move old) }
+            return .None
+        }
+        let reply = Wire.finish(move w)
+        match token_from(reply, now_s()) {
+            .Ok(t) => {
+                // A service that gives no new refresh token means the old one to be used again.
+                if t.refresh.is_empty() { t.refresh = s.refresh.clone() }
+                keep_token(folder, token_key(s.pairs), .Some(t))
+                return .Some(.Ok(()))
+            }
+            .Err(why) => {
+                if !s.renewing || reply.status == 0 { return .Some(.Err("The sign-in didn't work. $why")) }
+                s.renewing = false
+                s.refresh = ""
+                s.began_ms = now_ms()
+                s.begin(browser)
+                return .None
+            }
+        }
+    }
+    if now_ms() > s.began_ms + BROWSER_MS { return .Some(.Err("Nobody signed in within five minutes. Send the request again to try once more.")) }
+    s.greet()
+}
+
+pub fn now_s() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+/// Waits at the callback for the browser to bring the code.
+priv fn SignIn.greet(mut s: SignIn) -> Option<Result<(), str>> needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    if s.guest is .None {
+        let .Some(gate) = s.gate else { return .None }
+        let new: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(gate)
+        let .Some(new) = move new else { return .None }
+        s.guest_ms = now_ms()
+        if std.mem.replace(mut s.guest, .Some(move new)) is .Some(old) { close_quietly(move old) }
+    }
+    let line = ""
+    if s.guest is .Some(guest) {
+        let n: Option<u64> = try std.sys.Net.readable(guest)
+        if (n ?? 0) == 0 {
+            // Browsers also open connections that they may never use.
+            if now_ms() < s.guest_ms + 300 { return .None }
+        } else {
+            let got = std.bytes.Bytes.new()
+            let _: Option<u64> = try std.sys.Net.recv_upto(guest, mut got, 16_384)
+            line = std.text.from_utf8_lossy(got)
+        }
+    } else { return .None }
+    let .Some(guest) = std.mem.replace(mut s.guest, .None) else { return .None }
+    defer close_quietly(move guest)
+    let words = line.split(" ")
+    if words.len() < 2 || words[0] != "GET" { return .None }
+    let query = (words[1].find("?") ?? words[1].len())
+    let answer = words[1][std.num.min(query + 1, words[1].len())..words[1].len()].clone()
+    let ours = !s.state.is_empty() && in_query(answer, "state") == s.state
+    let page = if ours { PAGE } else { "Not found" }
+    let _ = try std.sys.Net.send(guest, std.bytes.of_str("HTTP/1.1 ${if ours { "200 OK" } else { "404 Not Found" }}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nConnection: close\r\n\r\n$page"))
+    // The browser also asks for an icon, and another page could try to send a code of its own.
+    if !ours { return .None }
+    let code = in_query(answer, "code")
+    if code.is_empty() {
+        let why = in_query(answer, "error_description")
+        return .Some(.Err("The sign-in didn't work. ${if why.is_empty() { in_query(answer, "error") } else { why }}"))
+    }
+    if std.mem.replace(mut s.gate, .None) is .Some(gate) { close_quietly(move gate) }
+    s.ask([Pair { name: "grant_type", value: "authorization_code" }, Pair { name: "code", value: code }
+        Pair { name: "redirect_uri", value: s.callback.clone() }, Pair { name: "code_verifier", value: s.verifier.clone() }])
+    .None
+}
+
+priv fn close_quietly(move fd: std.os.Fd) needs { std.sys.Net } { let _ = try std.sys.Net.close(move fd) }
+
+pub fn SignIn.drop(move s: SignIn) needs { std.sys.Process, std.sys.Net } {
+    let SignIn { wire, gate, guest, .. } = move s
+    if move wire is .Some(w) { Wire.drop(move w) }
+    if move gate is .Some(fd) { close_quietly(move fd) }
+    if move guest is .Some(fd) { close_quietly(move fd) }
+}
+
+priv fn in_query(query: str, name: str) -> str {
+    for part in query.split("&") {
+        let eq = part.find("=") ?? part.len()
+        if part[0..eq] != name || eq == part.len() { continue }
+        let out = ""
+        std.enc.push_percent_decode_form_lossy(mut out, part[eq + 1..part.len()])
+        return out
+    }
+    ""
+}
+
+priv fn token_from(r: Reply, now: i64) -> Result<Token, str> {
+    if r.status == 0 { return .Err(r.error.clone()) }
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(r.body, 50)
+    let v = read ?? .Null
+    let access = text_of(v, "access_token")
+    if access.is_empty() {
+        let why = text_of(v, "error_description")
+        if why.is_empty() { why = text_of(v, "error") }
+        return .Err(if why.is_empty() { "The service answered with status ${r.status} and no token." } else { why })
+    }
+    let refresh = text_of(v, "refresh_token")
+    // A line break would become a header of its own.
+    for i in 0..access.len() { if access.byte(i) <= 32 { return .Err("The service sent a token that can't be used.") } }
+    for i in 0..refresh.len() { if refresh.byte(i) <= 32 { refresh = ""; break } }
+    let for_: Option<f64> = try std.num.parse_f64(text_of(v, "expires_in"))
+    .Ok(Token { key: "", until: now + std.num.min(for_ ?? 3600.0, 315_360_000.0).to_i64(), access, refresh })
+}
+
+/// Gets a token while the caller waits, for AI tools. They can't sign in for the user.
+pub fn sign_in_now(folder: str, want: Wanted) -> Option<str> needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let s = SignIn.open(want, false)
+    let end = now_ms() + 60_000
+    while now_ms() < end {
+        if s.pump(folder, false) is .Some(done) {
+            SignIn.drop(move s)
+            return if done is .Err(why) { .Some(why) } else { .None }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    SignIn.drop(move s)
+    .Some("The sign-in service didn't answer within a minute.")
+}
+
+/// Shows a page in the user's own browser.
+fn open_page(url: str) -> bool needs { std.sys.Process } {
+    let words: Vec<str> = match std.os.target() {
+        .MacOs => ["/usr/bin/open", url.clone()]
+        .Windows => ["C:\\Windows\\System32\\rundll32.exe", "url.dll,FileProtocolHandler", url.clone()]
+        _ => ["xdg-open", url.clone()]
+    }
+    let child: Option<std.sys.IoChild> = try std.sys.spawn_io(std.sys.argv_command(words), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, detached: true, reset_sigpipe: true
+    })
+    let .Some(child) = move child else { return false }
+    if std.sys.IoChild.detach(move child) is .Err(e) {
+        let std.sys.IoDetachError { child, .. } = move e
+        std.sys.IoChild.abort(move child)
+        return false
+    }
+    true
+}

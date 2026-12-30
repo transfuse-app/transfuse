@@ -1,0 +1,133 @@
+/// `transfuse run`, for a terminal, a CI job or cron. It sends what the window would, without a window.
+namespace transfuse
+
+pub const USAGE: str = """
+    Transfuse sends your saved requests.
+
+      transfuse                       opens the window
+      transfuse run NAME [options]    sends a folder or one request
+      transfuse mcp                   lets AI tools use your requests
+
+    NAME is a folder such as Shop, or a request such as Shop/List.
+
+    Options of run:
+      --env NAME     the environment to use, instead of the one chosen in the window
+      --data FILE    run once for each row of a CSV or JSON file
+      --dir PATH     the folder with the requests, instead of ~/Transfuse
+      --help         shows this
+
+    The exit code is 0 if everything went well, 1 if a request failed and 2 if the command was wrong.
+    A request failed if it got no reply, a status of 400 or higher, a check that
+    failed, or a reply without a value to save.
+    """
+
+pub fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) }
+
+/// Says what is wrong with the command, where it doesn't mix with results.
+pub fn wrong(why: str) -> u8 needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("${printable(why)}\nFor help: transfuse --help\n"))
+    2
+}
+
+/// One line without anything that a terminal would act on. A part of it can come from a server.
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c < 32 || (c >= 127 && c < 160) { out.push(" ") } else { out.push(std.text.from_scalar(c)) } }
+    out
+}
+
+/// Runs the words after `run`, and gives the exit code.
+pub fn run_command(words: Vec<str>, home: str) -> u8 needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let folder = home.clone()
+    let target = ""
+    let env: Option<str> = .None
+    let data = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let eq = if words[i].starts_with("--") { words[i].find("=") ?? words[i].len() } else { words[i].len() }
+        let word = words[i][0..eq].clone()
+        if word == "--help" || word == "-h" { say(USAGE.trim()); return 0 }
+        if !word.starts_with("-") {
+            if !target.is_empty() { return wrong("Run one folder or request at a time. Put a name with spaces in quotes.") }
+            target = word
+            i += 1
+            continue
+        }
+        if word != "--env" && word != "--data" && word != "--dir" { return wrong("There is no option $word.") }
+        let value = words[i][std.num.min(eq + 1, words[i].len())..words[i].len()].clone()
+        if eq == words[i].len() && i + 1 < words.len() { i += 1; value = words[i].clone() }
+        if value.is_empty() { return wrong("$word needs a value.") }
+        match word { "--env" => env = .Some(value), "--data" => data = value, _ => folder = value }
+        i += 1
+    }
+    if target.is_empty() { return wrong("Say which folder or request to run.") }
+    let there: Option<bool> = try std.sys.Fs.exists(folder)
+    let loaded: Option<Vec<Saved>> = try load(folder)
+    let .Some(list) = loaded else { return wrong("Could not read $folder.") }
+    if there != .Some(true) { return wrong("There is no folder $folder.") }
+
+    // A request wins over a folder with the same name. `Shop/` can only be the folder.
+    let names: Vec<str> = []
+    for s in list { if same_name(s.name, target) { names = [s.name.clone()] } }
+    while target.ends_with("/") { target = target[0..target.len() - 1].clone() }
+    if names.is_empty() { names = in_folder(list, target) }
+    if names.is_empty() { return wrong("There is no folder or request named $target in $folder.") }
+    let used = chosen_env(folder)
+    if env is .Some(want) {
+        used = ""
+        for e in envs_in(folder) { if same_name(e, want) { used = e.clone() } }
+        if used.is_empty() { return wrong("There is no environment named $want in $folder.") }
+    }
+    let rows: Vec<Vec<Pair>> = [[]]
+    if !data.is_empty() { match read_data(data) { .Ok(got) => rows = move got, .Err(why) => return wrong(why) } }
+
+    let first = Carry { env: used.clone() }
+    let sent: u64 = 0
+    let bad: u64 = 0
+    for i in 0..rows.len() {
+        let carry = first.with_row(rows[i])
+        for name in names {
+            for s in list {
+                if s.name != name { continue }
+                let (well, line) = run_line(folder, s, mut carry)
+                sent += 1
+                if !well { bad += 1 }
+                say(printable("${if well { "ok  " } else { "FAIL" }}  ${if data.is_empty() { "" } else { "row ${i + 1}  " }}$line"))
+            }
+        }
+    }
+    say(printable("${if sent == 1 { "1 request" } else { "$sent requests" }}${if data.is_empty() { "" } else { " for ${rows.len()} rows" }}, $bad failed. ${if used.is_empty() { "No environment was used." } else { "Environment: $used" }}"))
+    if bad == 0 { 0 } else { 1 }
+}
+
+/// Sends one request. Says whether it went well, and how in one line.
+priv fn run_line(folder: str, s: Saved, mut carry: Carry) -> (bool, str) needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let before = carry.vals.clone()
+    match send_own(folder, s.name, s.request, WAIT_MS, mut carry) {
+        .Ok(r) => {
+            let more = if carry.miss.is_empty() { carry.passed() } else { std.text.join(carry.miss, " ") }
+            (carry.well(r.status), "${r.status}  ${s.request.method}  ${s.name}  ${time_text(r.micros)}${if more.is_empty() { "" } else { "  $more" }}")
+        }
+        .Err(why) => {
+            // The same words as for an AI tool, apart from who has to do something.
+            let text = why.replace("The user has to add it in Transfuse, under Variables.", "Add it to a .env file, or choose another one with --env.")
+                .replace("The user has to sign in first. Ask them to send this request in the Transfuse window.", "It needs a sign-in in the browser, which this command doesn't open.")
+                .replace("Only the user can open it, in Transfuse's window.", "Open it in the window.")
+            (false, "---  ${s.request.method}  ${s.name}  ${without_secrets(text, values_for(folder, s.name, carry.env), before)}")
+        }
+    }
+}
+
+/// A message can name the address or the file that didn't work, with values filled in.
+priv fn without_secrets(text: str, vars: Map<str, str>, late: Map<str, str>) -> str {
+    let out = text.clone()
+    for all in [vars.clone(), late.clone()] {
+        for name in all.keys() {
+            let .Some(value) = all.lookup(name) else { continue }
+            let secret = is_secret(name) || value.starts_with(FROM_REPLY)
+            if is_late(value) { value = value[1..value.len()].clone() }
+            if secret && !value.is_empty() { out = out.replace(value, HIDDEN) }
+        }
+    }
+    out
+}

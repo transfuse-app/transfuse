@@ -1,0 +1,35 @@
+namespace transfuse
+
+test "a certificate is only for its own host" {
+    for (typed, url) in [
+        ("api.test", "https://api.test/x"), ("API.test", "https://Api.Test:8443?x"), ("https://api.test/", "https://api.test"), ("api.test:8443", "https://api.test:8443/")
+        ("api.test:443", "https://api.test/"), ("api.test", "https://ann:p@api.test/"), ("[::1]", "https://[::1]:8443/"), ("[::1]:443", "https://[::1]/")
+    ] { assert is_for(typed, url) }
+    for (typed, url) in [
+        ("api.test", "https://other.test/"), ("api.test", "https://x.api.test/"), ("api.test", "https://api.test.other.test/"), ("API.test:8443", "https://api.test/")
+        ("api.test", "https://api.test:x@other.test/"), ("api.test", "https://api.test@other.test/"), ("api.test", "https://a@api.test@other.test/"), ("api.test", "https://other.test\\@api.test/")
+        // Curl goes to other.test for these.
+        ("api.test", "other.test/?x=https://api.test/"), ("api.test", "ftp://api.test/"), ("api.test", "https:///api.test/"), ("", "https://api.test/"), ("", "https://"), ("https://", "https://api.test/")
+    ] { assert !is_for(typed, url) }
+}
+
+test "a certificate is kept and given to curl" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/c")?
+        for name in ["/c/a.pem", "/c/k.pem", "/c/x.PFX"] { put(name, "x")? }
+        let one = Cert { host: "api.test", file: "/c/a.pem", key: "/c/k.pem", pass: "p\"w" }
+        assert keep_certs("/box", [one.clone(), Cert { host: "p12.test", file: "/c/x.PFX", key: "/c/k.pem" }, Cert { host: "new.test" }, Cert { host: "gone.test", file: "/c/gone.p12" }])
+        assert certs_in("/box").len() == 4 && certs_in("/box")[0] == one
+        // Curl takes what is after a colon for the passphrase.
+        assert cert_path(if WINDOWS { "C:\\a:b" } else { "/a:b\\c" }) == if WINDOWS { "C:\\\\a\\:b" } else { "/a\\:b\\\\c" }
+        assert cert_config("/box", "https://other.test/") == .Ok("")
+        if WINDOWS { assert cert_config("/box", "https://p12.test/") is .Ok(text) && text.starts_with(TO_LOAD) && text.ends_with("}\nno-location\n") } else { assert cert_config("/box", "https://p12.test/") == .Ok("cert = \"/c/x.PFX\"\ncert-type = \"P12\"\nno-location\n") }
+        assert cert_config("/box", "https://new.test/") is .Err(why) && why.contains("no file")
+        assert cert_config("/box", "https://gone.test/") is .Err(why) && why.contains("/c/gone.p12 is gone")
+        let got = cert_config("/box", "https://api.test/")
+        if WINDOWS { assert got is .Err(why) && why.contains(".pfx"); return }
+        assert got == .Ok("cert = \"/c/a.pem\"\nkey = \"/c/k.pem\"\npass = \"p\\\"w\"\nno-location\n")
+        assert route_config("/box", Request { url: "api.test/x" }) == got
+        assert keep_proxy("/box", "p.test:1") && route_config("/box", Request { url: "api.test" }) is .Ok(both) && both.starts_with("proxy = ") && both.ends_with("no-location\n")
+    }
+}

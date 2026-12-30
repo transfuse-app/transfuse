@@ -1,0 +1,59 @@
+namespace transfuse
+
+test "a GraphQL body is JSON that keeps what was typed" {
+    let g = Graph { query: "query A($$id: ID!) {\n  user(id: $$id) { name(as: \"x\") }\n}", vars: "{\n  \"id\": {{id}}\n}" }
+    let r = Request { url: "a.test", headers: "A: b\nContent-Type: text/x" }.with_graph(g)
+    assert r.headers == "# @graphql\nA: b\nContent-Type: application/json" && r.shape() == .Graph
+    assert r.body == "{\"query\": \"query A($$id: ID!) {\\n  user(id: $$id) { name(as: \\\"x\\\") }\\n}\", \"variables\": {\n  \"id\": {{id}}\n}}"
+    assert !r.header_lines().contains("graphql") && Request.from_file(r.to_file()) == r
+    // Half-written variables stay as they are too.
+    for vars in ["", "{\"a\": ", "{\"a\": 1}}", "[", "\"", "{\"a\": \"}\", \"b\": [1, {\"query\": 2}]}", "{\"é\": \"日本\"},"] {
+        let .Some(back) = graph_in(Graph { query: "{ a }", vars: vars.clone() }.text()) else { assert false; return }
+        assert back.query == "{ a }" && back.vars == vars.trim() && back.op == ""
+    }
+    // The way other tools write it.
+    let .Some(back) = graph_in("\n{ \"operationName\" : null, \"variables\": {\"a\": [1, 2]} , \"query\": \"{ é }\" }\n") else { assert false; return }
+    assert back.query == "{ é }" && back.vars == "{\"a\": [1, 2]}"
+    for other in ["[1]", "{", "{\"query\": 1}", "{\"query\": \"a\", \"extensions\": {}}", "{\"a\": 1}", "< /x", "{\"query\": \"a}"] { assert graph_in(other) is .None }
+    // Without the mark, or with another body, it is text.
+    assert Request { body: r.body.clone() }.shape() == .Text && Request { headers: "# @graphql", body: "< /x" }.shape() == .File
+}
+
+test "a query with more than one operation says which one to do" {
+    let two = "# query No { a }\nquery One($$a: In = {b: [\"{\"]}) @x(y: 1) { a }\nfragment query on T { b }\nmutation Two { b(t: \"\"\"query X {\"\"\") }"
+    assert operations_in(two) == ["One", "Two"] && operations_in("{ a { b } }") == [""] && operations_in("query { a } { b }") == ["", ""]
+    assert operations_in("") == [] && operations_in("query") == [""] && operations_in("}}\"") == []
+    assert Graph { query: two.clone() }.text().contains(", \"operationName\": \"One\", \"variables\": {}}")
+    let .Some(g) = graph_in(Graph { query: two.clone(), op: "Two" }.text()) else { assert false; return }
+    assert g.op == "Two"
+    // It isn't there any more, or there is only one.
+    assert Graph { query: two.clone(), op: "Three" }.text().contains("\"operationName\": \"One\"") && !Graph { query: "query One { a }", op: "One" }.text().contains("operationName")
+}
+
+test "values go into both halves, and wrong variables aren't sent" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/box")?
+        std.sys.Fs.write("/box/variables.env", std.bytes.of_str("q=a \"b\"\nn=7\nbad=x\nf=< /etc/passwd\n"))?
+        let r = Request { method: "POST", url: "a.test" }.with_graph(Graph { query: "{ a(b: \"\"\"{{q}}\"\"\") }", vars: "{\"id\": {{n}}}" })
+        let full = filled("/box", "r", "", r).0
+        assert full.body == "{\"query\": \"{ a(b: \\\"\\\"\\\"a \\\"b\\\"\\\"\\\"\\\") }\", \"variables\": {\"id\": 7}}" && full.lost_file() is .None
+        assert full.curl_config().contains("Content-Type: application/json") && !full.to_curl().contains("@graphql") && full.to_curl().contains("--data-raw")
+        for (vars, why) in [("{\"id\": {{bad}}}", "The GraphQL variables aren't"), ("{\"id\": {{no}}}", "{{no}} has no value"), ("{\"id\": 1", "The GraphQL"), ("[1]", "The GraphQL"), ("{{f}}", "The GraphQL")] {
+            let full = filled("/box", "r", "", r.with_graph(Graph { query: "{ a }", vars: vars.clone() })).0
+            assert full.lost_file() is .Some(got) && got.starts_with(why) && full.upload is .None
+        }
+        assert filled("/box", "r", "", r.with_graph(Graph {})).0.lost_file() is .None
+    }
+}
+
+test "a body becomes GraphQL and something else again" {
+    let r = Request { body: "{\"query\": \"{ a }\", \"variables\": {\"b\": 1}}" }.reshaped(.Graph)
+    assert r.shape() == .Graph && (graph_in(r.body) ?? Graph {}).vars == "{\"b\": 1}"
+    let text = r.reshaped(.Text)
+    assert text.headers == "" && text.body == r.body && text.shape() == .Text
+    assert r.reshaped(.Parts).headers == "Content-Type: multipart/form-data" && r.reshaped(.Parts).body == ""
+    assert r.reshaped(.File) == Request { body: "< " }
+    let form = Request { headers: "Content-Type: application/x-www-form-urlencoded\n# form: c=1", body: "a=1" }.reshaped(.Graph)
+    assert form.headers == "# @graphql\nContent-Type: application/json" && form.body == "{\"query\": \"\", \"variables\": {}}"
+    assert form.reshaped(.Text).body == "" && Request { body: "hello" }.reshaped(.Graph).body == form.body
+}

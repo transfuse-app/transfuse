@@ -1,0 +1,22 @@
+namespace transfuse
+
+test "a proxy is checked, kept and given to curl" {
+    provide { std.sys.MemFs } {
+        assert proxy_config("/box") == .Ok("")
+        let last = "noproxy = \"localhost,127.0.0.1,::1\"\n"
+        for (text, want) in [
+            ("proxy.test:8080", "proxy = \"http://proxy.test:8080\"\n")
+            (" HTTPS://proxy.test:443/ ", "proxy = \"https://proxy.test:443\"\n")
+            ("socks5://ann:p@w\"x@10.0.0.1:1080", "proxy = \"socks5://10.0.0.1:1080\"\nproxy-user = \"ann:p@w\\\"x\"\n")
+            ("http://ann@[::1]:80", "proxy = \"http://[::1]:80\"\nproxy-user = \"ann:\"\n")
+        ] {
+            assert keep_proxy("/box", text) && proxy_trouble(text) is .None
+            assert proxy_config("/box") == .Ok("$want$last")
+        }
+        for text in ["ftp://a.test:1", "a.test", "http://a.test:", "a.test:0", "a.test:99999", "a.test:80x", "http://:80", "a.test:80/x", "a b:80", "::1:80", "http://a.test\nurl = x:80", "socks4://a:1"] {
+            assert proxy_trouble(text) is .Some(_)
+            assert keep_proxy("/box", text) && proxy_config("/box") is .Err(why) && why.starts_with("Not sent. The proxy in Settings")
+        }
+        assert keep_proxy("/box", "") && proxy_config("/box") == .Ok("")
+    }
+}

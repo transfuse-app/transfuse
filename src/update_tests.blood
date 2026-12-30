@@ -1,0 +1,94 @@
+/// The daily look for a new version. The second test needs `tests/server.py` and `TRANSFUSE_LIVE=1`.
+namespace transfuse.app
+
+priv fn ask(state: str, day: i64) -> str {
+    let q = transfuse.look_query(state, day) ?? "nothing"
+    assert q == "nothing" || q.starts_with("?version=${transfuse.VERSION}&system=")
+    q[(q.find("first=") ?? 0)..q.len()].clone()
+}
+
+test "it looks once a day, and says when a week and four weeks are new" {
+    // Day 25 is a Monday, and so begins four weeks.
+    assert ask("", 25) == "nothing" && ask("off", 25) == "nothing" && ask("25", 25) == "nothing"
+    assert ask("seen", 30) == "first=month" && ask("24", 25) == "first=month"
+    assert ask("25", 26) == "first=day" && ask("31", 32) == "first=week" && ask("26", 52) == "first=week" && ask("26", 53) == "first=month"
+    // A clock that was set back is not a reason to stop.
+    assert ask("40", 39) == "first=day"
+    assert transfuse.newer("99.0.0\n") == .Some("99.0.0") && transfuse.newer("0.15.1") == .Some("0.15.1")
+    for old in [transfuse.VERSION, "0.9.9", "0.2.30", "", "<html>", "1.2", "1.2.3.4", "9.9.x", "-1.0.0", "https://a.test/9.9.9"] { assert transfuse.newer(old) is .None }
+}
+
+test "it explains itself first, and looks only after that" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let dir = std.path.join(std.sys.Env.var("RUNNER_TEMP") ?? std.sys.Env.var("TMPDIR") ?? "/tmp", "transfuse-updates")
+        let _ = try std.sys.Fs.remove(std.path.join(dir, ".updates"))
+        let asked: Option<transfuse.Wire> = .None
+        defer if move asked is .Some(w) { transfuse.Wire.drop(move w) }
+        let s = App.start(dir)
+        assert s.explain && !look(mut s, mut asked) && asked is .None
+        // No answer is fine: it looks the next time.
+        s = App.start(dir)
+        assert s.explain
+        s.update_url = "127.0.0.1:8765/latest"
+        let end = transfuse.now_ms() + 10_000
+        while !look(mut s, mut asked) && transfuse.now_ms() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+        assert s.newer == "99.0.0"
+        // It has looked today.
+        s = App.start(dir)
+        assert !s.explain && !look(mut s, mut asked) && asked is .None
+        tell(mut s, .Updates(false))
+        s = App.start(dir)
+        assert s.looked == "off" && !s.explain && !look(mut s, mut asked) && asked is .None
+        tell(mut s, .Updates(true))
+        let _ = look(mut s, mut asked)
+        assert asked is .Some(_)
+        if std.mem.replace(mut asked, .None) is .Some(old) { transfuse.Wire.drop(move old) }
+
+        // Someone from 0.10 is told about the count first. The number goes along the next time.
+        tell(mut s, .Updates(false))
+        transfuse.count_sent(dir)
+        assert transfuse.sent_count(dir) is .None
+        transfuse.keep_look(dir, "3")
+        for (told, want) in [(false, ""), (true, "&requests=2")] {
+            transfuse.keep_look(dir, "3")
+            s = App.start(dir)
+            assert s.explain != told
+            s.update_url = "127.0.0.1:8765/latest"
+            let end = transfuse.now_ms() + 10_000
+            while !look(mut s, mut asked) && transfuse.now_ms() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+            assert s.newer == "99.0.0"
+            let w = transfuse.Wire.start(transfuse.Request { url: "127.0.0.1:8765/seen" })?
+            while !w.pump() {}
+            assert std.text.from_utf8_lossy(transfuse.Wire.finish(move w).body).contains("first=month$want\"")
+            assert transfuse.sent_count(dir) == .Some(0)
+            for _ in 0..2 { transfuse.count_sent(dir) }
+        }
+        assert transfuse.sent_count(dir) == .Some(2)
+        std.sys.Fs.remove(std.path.join(dir, ".sent"))?
+        std.sys.Fs.remove(std.path.join(dir, ".updates"))?
+    }
+}
+
+test "Check now says how it went, and tells the server nothing" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let dir = std.path.join(std.sys.Env.var("RUNNER_TEMP") ?? std.sys.Env.var("TMPDIR") ?? "/tmp", "transfuse-check-now")
+        let asked: Option<transfuse.Wire> = .None
+        defer if move asked is .Some(w) { transfuse.Wire.drop(move w) }
+        let s = App.start(dir)
+        // It works with the daily check off, and leaves it off.
+        tell(mut s, .Updates(false))
+        for (url, newer) in [("127.0.0.1:8765/latest/same", ""), ("127.0.0.1:8765/latest/wrong", ""), ("127.0.0.1:1/latest", ""), ("127.0.0.1:8765/latest", "99.0.0")] {
+            s.update_url = url.clone()
+            tell(mut s, .CheckNow)
+            assert s.check is .Asking
+            let end = transfuse.now_ms() + 10_000
+            while !look(mut s, mut asked) && transfuse.now_ms() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+            assert s.newer == newer && s.looked == "off" && asked is .None && !s.by_hand
+            assert if url.ends_with("same") { s.check is .Newest } else if newer.is_empty() { s.check is .Failed } else { s.check is .None }
+            assert !look(mut s, mut asked) && asked is .None
+        }
+        std.sys.Fs.remove(std.path.join(dir, ".updates"))?
+    }
+}

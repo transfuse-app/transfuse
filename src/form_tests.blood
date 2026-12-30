@@ -1,0 +1,80 @@
+namespace transfuse
+
+test "the query of an address is a table" {
+    let r = Request { url: "a.test/x?a=1&b=c%20d+e&&flag#top", headers: "A: b" }
+    let (on, off) = r.rows(.Query)
+    assert on == [Row { name: "a", value: "1" }, Row { name: "b", value: "c d e" }, Row {}, Row { name: "flag" }] && off.is_empty()
+    // Only the row that changes is written anew.
+    let r = r.with_row(.Query, true, 0, .Some(Row { name: "a", value: "é&{{my name}}" }))
+    assert r.url == "a.test/x?a=%C3%A9%26{{my name}}&b=c%20d+e&&flag#top"
+    assert r.rows(.Query).0[0].value == "é&{{my name}}"
+    let r = r.flipped(.Query, true, 1)
+    assert r.url == "a.test/x?a=%C3%A9%26{{my name}}&&flag#top" && r.headers == "A: b\n# query: b=c%20d+e\n# query order: +-++"
+    assert !r.header_lines().contains("query")
+    let r = r.flipped(.Query, false, 0)
+    assert r.headers == "A: b" && r.url.ends_with("&b=c%20d+e&&flag#top")
+    let r = Request { url: "a.test#x" }.with_row(.Query, true, 0, .Some(Row { name: "q" }))
+    assert r.url == "a.test?q=#x"
+    assert r.with_row(.Query, true, 0, .None).url == "a.test#x"
+    assert Request { url: "" }.rows(.Query).0.is_empty()
+}
+
+test "switching query rows back on restores the order of repeated names" {
+    let r = Request { url: "a.test?q=red%20blue&tag=one&tag=two#top", headers: "X: y" }
+    let off = r.flipped(.Query, true, 1)
+    assert off.url == "a.test?q=red%20blue&tag=two#top"
+    assert Request.from_file(off.to_file()).flipped(.Query, false, 0) == r
+}
+
+test "query order follows edits and removals while several rows are off" {
+    let r = Request { url: "a.test?a=1&b=2&c=3&d=4" }
+    let off = r.flipped(.Query, true, 2).flipped(.Query, true, 0)
+    assert off.url == "a.test?b=2&d=4"
+    assert off.flipped(.Query, false, 1).flipped(.Query, false, 0) == r
+    let edit = off.with_row(.Query, false, 1, .Some(Row { name: "c", value: "new" }))
+    let less = edit.with_row(.Query, true, 0, .None).with_row(.Query, false, 0, .None)
+    assert less.flipped(.Query, false, 0) == Request { url: "a.test?c=new&d=4" }
+    let old = Request { url: "a.test?a=1", headers: "# query: b=2" }
+    assert old.flipped(.Query, false, 0) == Request { url: "a.test?a=1&b=2" }
+}
+
+test "forms keep their rows, their files and what is off" {
+    let r = Request { method: "POST", body: "{}" }.reshaped(.Parts)
+    assert r.shape() == .Parts && r.body == "" && r.headers == "Content-Type: multipart/form-data"
+    let odd: Vec<Row> = [Row { name: "a", value: "x=1" }, Row { name: "#b", value: "@me" }, Row { name: "c", value: " two\nlines \"\\" }, Row { name: "d", value: "C:\\é.png", file: true }, Row { name: "e", value: "\\n" }]
+    for i in 0..odd.len() { r = r.with_row(.Parts, true, i, .Some(odd[i].clone())) }
+    assert r.body == "a=x=1\n\"#b\"=\"@me\"\nc=\" two\\nlines \\\"\\\\\"\nd=@C:\\é.png\ne=\\n"
+    assert r.rows(.Parts).0 == odd && r.reads_files()
+    assert Request.from_file(r.to_file()).rows(.Parts).0 == odd
+    let off = r.flipped(.Parts, true, 0)
+    assert off.rows(.Parts).0.len() == 4 && off.rows(.Parts).1 == [Row { name: "a", value: "x=1" }]
+    let form = off.reshaped(.Form)
+    assert form.shape() == .Form && form.body == "%23b=%40me&c=%20two%0Alines%20%22%5C&d=&e=%5Cn"
+    assert form.headers == "# form: a=x%3D1\nContent-Type: application/x-www-form-urlencoded" || form.headers == "Content-Type: application/x-www-form-urlencoded\n# form: a=x%3D1"
+    let text = form.reshaped(.Text)
+    assert text.headers == "" && text.body == "" && text.shape() == .Text
+    assert text.reshaped(.File).body == "< " && text.reshaped(.File).shape() == .File
+    // Parts that were written by hand stay a text.
+    assert Request { headers: "Content-Type: multipart/form-data; boundary=x", body: "--x" }.shape() == .Text
+    assert Request { body: "< a\nb" }.shape() == .Text && Request { body: "<a>" }.shape() == .Text
+}
+
+test "values are filled in but never become a file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/box")?
+        std.sys.Fs.write("/box/variables.env", std.bytes.of_str("x=@/etc/passwd\nn=a=b\nf=/box/variables.env\n"))?
+        let head = "Content-Type: multipart/form-data"
+        let r = filled("/box", "r", "", Request { method: "POST", headers: head.clone(), body: "a={{x}}\n{{n}}=1\n=2\nc=@{{f}}\n# d=@/no" }).0
+        assert r.parts == [Row { name: "a", value: "@/etc/passwd" }, Row { name: "ab", value: "1" }, Row { name: "c", value: "/box/variables.env", file: true }]
+        assert r.lost_file() is .None && r.body == ""
+        let text = r.curl_config()
+        assert text.contains("\nform-string = \"a=@/etc/passwd\"\n") && text.contains("\nform = \"c=@\\\"/box/variables.env\\\"\"\n")
+        assert !text.contains("data-raw") && !text.contains("header = \"Content-Type")
+        let r = filled("/box", "r", "", Request { method: "POST", body: "{{x}}" }).0
+        assert r.upload is .None && r.body == "@/etc/passwd"
+        let r = filled("/box", "r", "", Request { method: "PUT", body: "< /nope" }).0
+        assert r.lost_file() is .Some(why) && why.contains("/nope")
+        assert r.curl_config().contains("\ndata-binary = \"@/nope\"\n") && r.header_lines().contains("octet-stream")
+        assert filled("/box", "r", "", Request { headers: head, body: "p=@" }).0.lost_file() == .Some("p has no file yet. Choose one under Body.")
+    }
+}

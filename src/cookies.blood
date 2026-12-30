@@ -1,0 +1,47 @@
+/// The cookies that servers set. Curl reads and writes them in one file beside the saved requests, as plain text.
+/// Only requests from the window use them, so an AI tool never gets to see one.
+namespace transfuse
+
+/// Curl's own format, or only `off`.
+priv const COOKIES: str = ".cookies"
+
+/// How many cookies there are, or nothing if they are turned off.
+pub fn cookies_in(folder: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = read_text(std.path.join(folder, COOKIES)) ?? ""
+    if text.trim() == "off" { return .None }
+    let n: u64 = 0
+    // A line that starts with `#` is a comment, apart from this one.
+    for line in text.lines() { if !line.trim().is_empty() && (!line.starts_with("#") || line.starts_with("#HttpOnly_")) { n += 1 } }
+    .Some(n)
+}
+
+/// Removes all cookies, and turns them on or off. Says whether that worked.
+pub fn clear_cookies(folder: str, on: bool) -> bool needs { std.sys.Fs } {
+    keep_private(std.path.join(folder, COOKIES), if on { "" } else { "off\n" })
+}
+
+/// The part of curl's settings for the cookies.
+pub fn cookie_config(folder: str, r: Request) -> str needs { std.sys.Fs } {
+    let path = std.path.join(folder, COOKIES)
+    // Curl would send a path with a `=` in it as if it were a cookie.
+    if cookies_in(folder) is .None || path.contains("=") { return "" }
+    // Curl would send both. The one that was typed is what the user wants.
+    for (name, _) in r.header_pairs() { if same_name(name, "cookie") { return "" } }
+    // Curl keeps who can read the file, but would let everybody read a new one.
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { let _ = keep_private(path, "") }
+    let out = ""
+    setting(mut out, "cookie", path)
+    setting(mut out, "cookie-jar", path)
+    out
+}
+
+/// Writes a file that only this user can read, where the system knows such a thing.
+fn keep_private(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(split_name(path).0)
+    let _ = try std.sys.Fs.remove(path)
+    let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)
+    let .Some(fd) = move made else { return false }
+    let done: Option<()> = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    let _ = try std.sys.Fs.close(move fd)
+    done is .Some(_)
+}

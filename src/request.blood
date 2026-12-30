@@ -1,0 +1,175 @@
+/// One saved request, and the `.http` text it is kept as.
+namespace transfuse
+
+pub const METHODS: [str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+
+/// `headers` is what the user typed, one `Name: value` a line.
+@derive(Eq)
+pub struct Request {
+    method: str = "GET"
+    url: str = ""
+    headers: str = ""
+    body: str = ""
+    /// What `filled` makes of a body with files. Only curl gets to see these.
+    parts: Vec<Row> = []
+    upload: Option<str> = .None
+}
+
+/// The file's text: the method and address, the headers, a blank line and the body.
+pub fn Request.to_file(r: Request) -> str {
+    let out = "${r.method} ${r.url}\n"
+    for line in r.headers.lines() {
+        if !line.trim().is_empty() {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out.push("\n")
+    out.push(r.body)
+    out
+}
+
+pub fn Request.from_file(text: str) -> Request {
+    let r = Request {}
+    let at: u64 = 0
+    let first = true
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let line = trim_cr(text[at..end])
+        at = std.num.min(end + 1, text.len())
+        if first {
+            let gap = line.find(" ") ?? 0
+            let word = line[0..gap]
+            if is_method(word) {
+                r.method = word.clone()
+                r.url = line[gap..line.len()].trim()
+            } else {
+                r.url = line.trim()
+            }
+            first = false
+        } else if line.is_empty() {
+            r.body = text[at..text.len()].clone()
+            break
+        } else {
+            if !r.headers.is_empty() { r.headers.push("\n") }
+            r.headers.push(line)
+        }
+    }
+    r
+}
+
+/// The address to call. One without a scheme gets `https`, or `http` on this Mac.
+pub fn Request.address(r: Request) -> str {
+    let url = r.url.trim().replace(" ", "%20")
+    if url.is_empty() || url.contains("://") { return url }
+    let host = host_of(url)
+    if host == "localhost" || host.starts_with("127.") || host == "[::1]" { "http://$url" } else { "https://$url" }
+}
+
+/// The headers that are on, with the ones that sign in ready to send.
+fn Request.header_pairs(r: Request) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw in r.headers.lines() {
+        let line = raw.trim()
+        let colon = line.find(":") ?? 0
+        // Curl would read a file for a line that starts with `@`.
+        if colon == 0 || line.starts_with("#") || line.starts_with("@") { continue }
+        // Curl does these by itself, from other settings.
+        if sign_line(line) is .Some((kind, _)) && (kind == .Digest || kind == .Ntlm || kind == .Aws || kind == .OAuth) { continue }
+        let name = line[0..colon].trim()
+        let value = line[colon + 1..line.len()].trim()
+        // `Basic name:password` is easier to read, and names can be filled in.
+        if same_name(name, "authorization") && value.len() > 6 && same_name(value[0..6], "basic ") && value.contains(":") {
+            out.push((name.clone(), "Basic ${basic(value[6..value.len()].trim())}"))
+        } else { out.push((name.clone(), value.clone())) }
+    }
+    out
+}
+
+/// The header lines curl gets. A body without a type is sent as JSON or plain text.
+pub fn Request.header_lines(r: Request) -> str {
+    let out = ""
+    let typed = false
+    for (name, value) in r.header_pairs() {
+        if same_name(name, "content-type") { typed = true }
+        // Curl adds the boundary to this one.
+        if same_name(name, "content-type") && !r.parts.is_empty() { continue }
+        // Curl removes a header without a value, unless it ends in a semicolon.
+        out.push(if value.is_empty() { "$name;\n" } else { "$name: $value\n" })
+    }
+    if !typed {
+        let body = r.body.trim()
+        out.push(if !r.parts.is_empty() { "" }
+            else if r.upload is .Some(_) { "Content-Type: application/octet-stream\n" }
+            else if body.is_empty() { "Content-Type:\n" }
+            else if body.starts_with("{") || body.starts_with("[") { "Content-Type: application/json\n" }
+            else { "Content-Type: text/plain\n" })
+    }
+    out.push("Expect:\n")
+    out
+}
+
+priv fn basic(pair: str) -> str { std.enc.base64_str(std.bytes.of_str(pair), .Standard) }
+
+/// A name for a request that has none, such as `api.github.com users ada`.
+pub fn Request.title(r: Request) -> str {
+    let url = r.url.trim()
+    let start = (url.find("://") ?? 0)
+    if start > 0 { start += 3 }
+    let end = url.find_from("?", start) ?? url.len()
+    file_name(url[start..end])
+}
+
+/// `name` with spaces for what a file name can't have.
+pub fn file_name(name: str) -> str {
+    let out = ""
+    let len: u64 = 0
+    for c in name.chars() {
+        if len >= 80 { break }
+        let bad = c < 32 || c == 127 || c == '/' || c == ':' || c == '\\'
+            || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*'
+        if bad { out.push(" ") } else { out.push(std.text.from_scalar(c)) }
+        len += 1
+    }
+    let clean = out.trim()
+    while clean.starts_with(".") { clean = clean[1..clean.len()].trim() }
+    // Windows keeps these names for devices, with any ending.
+    for device in ["con", "prn", "aux", "nul"] { if same_name(clean, device) { return "$clean request" } }
+    clean
+}
+
+priv fn is_method(word: str) -> bool {
+    for m in METHODS { if m == word { return true } }
+    false
+}
+
+priv fn lower(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+/// A text with small letters, apart from the ones that aren't in ASCII.
+pub fn low(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() { out.push_byte(lower(text.byte(i))) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether two names are the same apart from capitals.
+fn same_name(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn host_of(url: str) -> str {
+    let end = url.len()
+    for stop in ["/", "?", "#"] { end = std.num.min(end, url.find(stop) ?? end) }
+    let host = url[0..end]
+    if host.starts_with("[") { return host[0..std.num.min((host.find("]") ?? 0) + 1, host.len())].clone() }
+    host[0..(host.find(":") ?? host.len())].clone()
+}
+
+priv fn trim_cr(line: str) -> str {
+    let end = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+    line[0..end].clone()
+}

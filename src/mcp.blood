@@ -1,0 +1,341 @@
+/// Lets AI tools use the saved requests, as an MCP server on standard input and output.
+/// https://modelcontextprotocol.io/specification
+namespace transfuse
+
+/// The first one has no opening handshake. The others start with `initialize`.
+priv const VERSIONS: [str; 5] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const SERVER: str = r#"{"name":"transfuse","title":"Transfuse","version":"0.15.0"}"#
+priv const ABOUT: str = "Transfuse keeps the user's HTTP requests. Prefer send_saved_request when a saved request fits, because it signs in with the user's own headers. Their values are hidden from you. {{name}} stands for a value from the environment the user chose."
+priv const HIDDEN: str = "(hidden)"
+priv const SHOWN_MAX: u64 = 100_000
+priv const WAIT_MS: u64 = 60_000
+/// Many AI tools give up on an answer after a minute. A run starts nothing new after the first of these.
+priv const RUN_MS: u64 = 25_000
+priv const RUN_WAIT_MS: u64 = 30_000
+
+priv const TOOLS: str = r#"[
+{"name":"list_requests","title":"List saved requests","description":"Lists the requests saved in Transfuse, with their names, methods and addresses. A name such as Shop/Users/List is in folders. Also says which environment is in use.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"get_request","title":"Read a saved request","description":"Shows a saved request with its headers and body. Values of sign-in headers are hidden.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"A name from list_requests"}},"required":["name"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"send_saved_request","title":"Send a saved request","description":"Sends a saved request with its sign-in and the values of the environment in use, and returns the status, headers and body. It can change or delete data on the server.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"A name from list_requests"}},"required":["name"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
+{"name":"run_folder","title":"Send every request in a folder","description":"Sends the saved requests in a folder and its subfolders, one after another in the order of their names, and returns each status and the start of each body. Use it to find out whether an API still works after a change: read the replies and judge them yourself, because a status of 200 can still have wrong data. It can change or delete data on the server, so look at the requests first.","inputSchema":{"type":"object","properties":{"folder":{"type":"string","description":"A folder, such as Shop or Shop/Users"},"start_at":{"type":"string","description":"The name of the request to start at, to go on after a run that stopped"}},"required":["folder"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
+{"name":"send_request","title":"Send a new request","description":"Sends an HTTP request without saving it, and returns the status, headers and body. It can change or delete data on the server.","inputSchema":{"type":"object","properties":{"method":{"type":"string","enum":["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"],"default":"GET"},"url":{"type":"string"},"headers":{"type":"object","additionalProperties":{"type":"string"}},"body":{"type":"string"}},"required":["url"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
+{"name":"save_request","title":"Save a request","description":"Saves a new request in Transfuse without sending it. Put it in folders with a name such as Shop/Users/List. {{name}} is filled in from the user's environment when it is sent, but not for tokens or passwords. It never replaces one: if the name is taken, the new one gets a number.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"method":{"type":"string","enum":["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"],"default":"GET"},"url":{"type":"string"},"headers":{"type":"object","additionalProperties":{"type":"string"}},"body":{"type":"string"}},"required":["name","url"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}
+]"#
+
+/// Answers messages, one a line, until the other side closes the input.
+pub fn serve(folder: str) needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    let held = std.bytes.Bytes.new()
+    let carry = Carry {}
+    while true {
+        let from_ = held.len()
+        if std.sys.Stdio.read_in(mut held)? == 0 { return }
+        let start: u64 = 0
+        for i in from_..held.len() {
+            if held.view_of()[i] != 10 { continue }
+            let line = std.text.from_utf8_lossy(held.view_of()[start..i])
+            start = i + 1
+            if line.trim().is_empty() { continue }
+            if respond(line, folder, mut carry) is .Some(out) { std.sys.Stdio.write_out(std.bytes.of_str("$out\n"))? }
+        }
+        if start > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(held.view_of()[start..held.len()])
+            held = move rest
+        }
+    }
+}
+
+/// The answer to one message, or nothing if it doesn't ask for one.
+fn respond(line: str, folder: str, mut carry: Carry) -> Option<str> needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(line), 200)
+    let .Some(m) = read else { return .Some(refusal("null", -32700, "This isn't JSON")) }
+    if !m.is_object() || member(m, "method").as_str() is .None {
+        // Answers to a server's own questions have no method. This server asks none.
+        return if m.is_object() && m.get_view("id") is .Some(_) && (m.get_view("result") is .Some(_) || m.get_view("error") is .Some(_)) { .None } else { .Some(refusal("null", -32600, "This isn't a request")) }
+    }
+    let .Some(asked) = m.get_view("id") else { return .None }
+    let id = asked.to_owned().encode()
+    let params = member(m, "params")
+    let version = text_of(member(params, "_meta"), "io.modelcontextprotocol/protocolVersion")
+    if !version.is_empty() && !versions().contains(json_text(version)) {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":${versions()},\"requested\":${json_text(version)}}}}")
+    }
+    let result = match text_of(m, "method") {
+        "initialize" => {
+            let want = text_of(params, "protocolVersion")
+            // A client that knows the first version doesn't send this.
+            let known = false
+            for i in 1..VERSIONS.len() { if VERSIONS[i] == want { known = true } }
+            if !known { want = "2025-11-25" }
+            "{\"protocolVersion\":${json_text(want)},\"capabilities\":{\"tools\":{}},\"serverInfo\":$SERVER,\"instructions\":${json_text(ABOUT)}}"
+        }
+        "server/discover" => "{\"resultType\":\"complete\",\"supportedVersions\":${versions()},\"capabilities\":{\"tools\":{}},\"instructions\":${json_text(ABOUT)},\"ttlMs\":3600000,\"cacheScope\":\"public\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$SERVER}}"
+        "ping" => "{}"
+        "tools/list" => "{\"resultType\":\"complete\",\"tools\":${TOOLS.replace("\n", "")},\"ttlMs\":3600000,\"cacheScope\":\"public\"}"
+        "tools/call" => {
+            let name = text_of(params, "name")
+            let args = member(params, "arguments")
+            if !args.is_object() && !args.is_null() { return .Some(refusal(id, -32602, "The arguments must be an object")) }
+            let .Some((ok, text)) = use_tool(name, args, folder, mut carry) else { return .Some(refusal(id, -32602, "Unknown tool: $name")) }
+            "{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":${json_text(text)}}],\"isError\":${!ok}}"
+        }
+        _ => return .Some(refusal(id, -32601, "Method not found"))
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+priv fn versions() -> str {
+    let out: Vec<str> = []
+    for v in VERSIONS { out.push(json_text(v)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn refusal(id: str, code: i64, why: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${json_text(why)}}}"
+}
+
+/// Whether it worked and what to say, or nothing if there is no such tool.
+priv fn use_tool(name: str, args: std.json.Value, folder: str, mut carry: Carry) -> Option<(bool, str)> needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let own = match name {
+        "list_requests" | "get_request" | "send_saved_request" | "run_folder" => true
+        "send_request" | "save_request" => false
+        _ => return .None
+    }
+    let list: Vec<Saved> = []
+    if name != "send_request" {
+        match try load(folder) {
+            .Ok(all) => list = move all
+            .Err(_) => return .Some((false, "Could not read $folder"))
+        }
+    }
+    if name == "list_requests" {
+        if list.is_empty() { return .Some((true, "There are no saved requests.")) }
+        let env = chosen_env(folder)
+        let out = if env.is_empty() { "" } else { "Environment: $env\n" }
+        for r in list { out.push("${r.name}: ${r.request.method} ${hide_address(r.request.url)}\n") }
+        return .Some((true, out))
+    }
+    carry.under(chosen_env(folder))
+    if name == "run_folder" { return .Some(run_folder(list, folder, args, mut carry)) }
+    let r = Request {}
+    let title = text_of(args, "name")
+    if own {
+        let found = false
+        for s in list { if !found && s.name == title { r = s.request.clone(); found = true } }
+        for s in list { if !found && same_name(s.name, title) { r = s.request.clone(); title = s.name.clone(); found = true } }
+        if !found { return .Some((false, "There is no saved request named \"$title\". Use list_requests to see the names.")) }
+        if name == "get_request" { return .Some((true, hide(r).to_file())) }
+    } else {
+        r.url = text_of(args, "url").trim()
+        if r.url.is_empty() { return .Some((false, "url is missing")) }
+        let method = text_of(args, "method")
+        if !method.is_empty() {
+            if !is_method(method) { return .Some((false, "$method isn't a method that Transfuse can send")) }
+            r.method = method
+        }
+        r.body = text_of(args, "body")
+        if member(args, "headers") is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let value = if values[i].as_str() is .Some(text) { text } else { values[i].encode() }
+                add_header(mut r, keys[i].replace(":", " "), value, false)
+            }
+        }
+    }
+    // The token of a sign-in that the user did could otherwise go to any server.
+    if !own && sign_in_of(r.headers).0 == .OAuth { return .Some((false, "Only the user can set up an OAuth 2.0 sign-in. Leave it out, and they can add it in Transfuse.")) }
+    // Any file on this computer could otherwise go to any server.
+    if !own && r.reads_files() { return .Some((false, "Only the user can add a file to a request. Leave it out, and they can choose one in Transfuse, under Body.")) }
+    if name == "save_request" {
+        // A line break in an address would become a header in the file.
+        r.url = r.url.replace("\r", "").replace("\n", "")
+        let (dir, leaf) = split_name(title)
+        let clean = file_name(leaf)
+        if clean.is_empty() { return .Some((false, "name is missing")) }
+        let free = free_name(list, join_name(clean_folder(dir), clean), .None)
+        // It could change where the user's other requests go.
+        if !rules_in(r.headers).is_empty() { return .Some((false, "Only the user can save values from a reply. Leave it out, and they can add it in Transfuse, under Variables.")) }
+        let vars = values_for(folder, free, chosen_env(folder))
+        for s in list { for rule in rules_in(s.request.headers) { vars.insert(rule.name.trim().clone(), "{{secret}}") } }
+        // Otherwise a request to any server could show the AI tool what a token is.
+        if uses_secret("${r.url}\n${r.headers}\n${r.body}", vars, 0) { return .Some((false, "Not saved. It uses a value that looks like a token or a password. Leave it out, and the user can add it in Transfuse.")) }
+        if (try save(folder, free, r)) is .Err(_) { return .Some((false, "Could not save to $folder")) }
+        return .Some((true, "Saved as \"$free\"."))
+    }
+    let got = if own { send_own(folder, title, r, WAIT_MS, mut carry) } else {
+        let plain = r.clone()
+        pack(mut r, plain, Map.new<str, str>(), false)
+        if !r.parts.is_empty() { r.body = "" }
+        // Only a request that is saved says who the user is.
+        deliver(folder, r, proxy_config(folder), WAIT_MS)
+    }
+    match got { .Ok(reply) => .Some((true, "${missed(carry)}${told(reply)}")), .Err(why) => .Some((false, why)) }
+}
+
+/// What was wrong with the last reply, a line for each, or that its checks passed.
+priv fn missed(c: Carry) -> str {
+    let good = c.passed()
+    if !c.miss.is_empty() { "${std.text.join(c.miss, "\n")}\n" } else if !good.is_empty() { "$good\n" } else { "" }
+}
+
+/// Sends a saved request with its sign-in and the values of the environment of `carry`, saves what its rules find and does its checks.
+priv fn send_own(folder: str, title: str, r: Request, most: u64, mut carry: Carry) -> Result<Reply, str> needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let asked = ""
+    let got = send_filled(folder, title, r, most, carry, mut asked)
+    let none = Reply {}
+    let reply = if got is .Ok(reply) { reply } else { none }
+    carry.take(rules_in(r.headers), reply)
+    carry.judge(r.headers, asked, reply)
+    got
+}
+
+priv fn send_filled(folder: str, title: str, r: Request, most: u64, carry: Carry, mut asked: str) -> Result<Reply, str> needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let env = carry.env.clone()
+    let (full, missing) = filled_with(folder, title, env, carry.vals, r)
+    asked = full.headers.clone()
+    if missing is .Some(name) { return .Err("Not sent. {{$name}} has no value${if env.is_empty() { "" } else { " in the $env environment" }}. The user has to add it in Transfuse, under Variables.") }
+    if full.lost_file() is .Some(why) { return .Err("Not sent. $why") }
+    let (ready, want) = signed(folder, full, now_s())
+    if want is .Some(want) {
+        if sign_in_now(folder, want) is .Some(why) { return .Err("Not sent. $why") }
+        ready = signed(folder, full, now_s()).0
+    }
+    if sign_in_of(ready.headers).0 == .OAuth { return .Err("Not sent. The sign-in gave no token that can be used.") }
+    let got = deliver(folder, ready, route_config(folder, ready), most)
+    if got is .Ok(reply) && reply.status == 401 { expire_token(folder, full) }
+    got
+}
+
+/// Sends a request and waits for the reply, but not longer than `most` milliseconds.
+priv fn deliver(folder: str, r: Request, way: Result<str, str>, most: u64) -> Result<Reply, str> needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if is_socket(r.url) { return .Err("This is a WebSocket. Only the user can open it, in Transfuse's window.") }
+    if r.body.len() > 9_000_000 { return .Err("The body is too large. It can be up to 9 MB.") }
+    let way = match way { .Ok(text) => with_key(text)?, .Err(why) => return .Err(why.clone()) }
+    let started: Option<Wire> = try Wire.start_with(r, way)
+    let .Some(w) = move started else { return .Err("Could not start curl") }
+    count_sent(folder)
+    let end = now_ms() + most
+    while !w.pump() {
+        if now_ms() > end {
+            // A stream can go on for ever, so what came is the reply.
+            let some = w.so_far(most)
+            Wire.drop(move w)
+            if some is .Some(r) { return .Ok(r) }
+            return .Err("There was no complete reply within ${most / 1000} seconds.")
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let got = Wire.finish(move w)
+    if got.status == 0 { .Err(got.error.clone()) } else { .Ok(got) }
+}
+
+/// The saved requests in a folder and in the folders inside it, without the WebSockets. They are in the order of the list.
+pub fn in_folder(list: Vec<Saved>, dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in list { for d in folders_of(s.name) { if same_name(d, dir) && !is_socket(s.request.url) { out.push(s.name.clone()) } } }
+    out
+}
+
+/// Whether a request went well enough that nobody has to look.
+pub fn went_well(status: i64) -> bool { status > 0 && status < 400 }
+
+/// Sends every request in a folder, one after another, and tells the AI tool enough to judge the replies.
+priv fn run_folder(list: Vec<Saved>, folder: str, args: std.json.Value, mut carry: Carry) -> (bool, str) needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let dir = text_of(args, "folder").trim().clone()
+    while dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
+    let names = in_folder(list, dir)
+    if names.is_empty() { return (false, "There are no requests in a folder named \"$dir\". Use list_requests to see the names.") }
+    let from_ = text_of(args, "start_at")
+    let first: u64 = 0
+    if !from_.is_empty() {
+        first = names.len()
+        for i in 0..names.len() { if same_name(names[i], from_) { first = i } }
+        if first == names.len() { return (false, "There is no request named \"$from_\" in $dir.") }
+    }
+    let out = ""
+    let sent: u64 = 0
+    let bad: u64 = 0
+    let end = now_ms() + RUN_MS
+    let next = first
+    while next < names.len() && (sent == 0 || now_ms() < end) {
+        let r = Request {}
+        for s in list { if s.name == names[next] { r = s.request.clone() } }
+        out.push("\n## ${names[next]}: ${r.method} ${hide_address(r.url)}\n")
+        match send_own(folder, names[next], r, RUN_WAIT_MS, mut carry) {
+            .Ok(reply) => {
+                if !carry.well(reply.status) { bad += 1 }
+                out.push(missed(carry))
+                out.push("Status ${reply.status}, ${time_text(reply.micros)}, ${size_text(reply.body.len())}\n")
+                let text = if reply.readable() is .Some((text, _)) { text } else { "The body isn't text." }
+                let most = std.num.min(if carry.well(reply.status) { 1500 } else { 4000 }, std.num.max(out.len(), SHOWN_MAX) - out.len())
+                if text.len() > most { text = "${text[0..std.text.floor_char_boundary(text, most)]}\n(cut off, send_saved_request shows all of it)" }
+                out.push("$text\n")
+            }
+            .Err(why) => { bad += 1; out.push("$why\n") }
+        }
+        sent += 1
+        next += 1
+    }
+    let head = "Sent $sent of ${names.len()} requests in $dir. $bad had an error, a status of 400 or higher, or a check that failed.\n"
+    if next < names.len() { head.push("Stopped because it took long. Call run_folder again with start_at \"${names[next]}\" for the rest.\n") }
+    (true, "$head$out")
+}
+
+/// A reply as text: the status line, the headers, an empty line and the body.
+priv fn told(r: Reply) -> str {
+    let out = "Status ${r.status}, ${time_text(r.micros)}, ${size_text(r.body.len())}\n"
+    for line in r.head.replace("\r", "").lines() {
+        let colon = line.find(":") ?? 0
+        if colon == 0 { continue }
+        out.push(if is_secret(line[0..colon]) { "${line[0..colon]}: $HIDDEN" } else { line.clone() })
+        out.push("\n")
+    }
+    out.push("\n")
+    let .Some((text, _)) = r.readable() else { out.push("The body isn't text."); return out }
+    if text.len() <= SHOWN_MAX { out.push(text); return out }
+    out.push(text[0..std.text.floor_char_boundary(text, SHOWN_MAX)])
+    out.push("\n\nThe rest of the body was left out. It has ${text.len()} bytes in all.")
+    out
+}
+
+/// Whether a header or a part of an address is likely to hold a password or a token.
+fn is_secret(name: str) -> bool {
+    let low = low(name)
+    for word in ["auth", "token", "key", "secret", "cookie", "pass", "pwd", "jwt", "bearer", "session", "signature", "credential"] { if low.contains(word) { return true } }
+    false
+}
+
+/// The request without the values that sign the user in.
+fn hide(r: Request) -> Request {
+    let out = Request { method: r.method.clone(), url: hide_address(r.url), headers: "", body: r.body.clone() }
+    for line in r.headers.lines() {
+        let colon = line.find(":") ?? 0
+        if !out.headers.is_empty() { out.headers.push("\n") }
+        // A part of the address that is off.
+        if line.starts_with(OFF_QUERY) { out.headers.push("$OFF_QUERY${hide_address("?${line[OFF_QUERY.len()..line.len()]}")[1..]}"); continue }
+        out.headers.push(if colon > 0 && is_secret(line[0..colon]) { "${line[0..colon]}: $HIDDEN" } else { line.clone() })
+    }
+    out
+}
+
+fn hide_address(url: str) -> str {
+    let start = url.find("://") ?? 0
+    if start > 0 { start += 3 }
+    let query = url.find("?") ?? url.len()
+    let path = url.find_from("/", start) ?? query
+    let host = url[start..std.num.max(start, std.num.min(path, query))].clone()
+    let out = url[0..start].clone()
+    let at: u64 = 0
+    while (try host.find_from("@", at)) is .Ok(i) { at = i + 1 }
+    if at > 0 { out.push("$HIDDEN@") }
+    out.push(host[at..host.len()])
+    out.push(url[start + host.len()..std.num.max(query, start + host.len())])
+    if query >= url.len() { return out }
+    let first = true
+    for part in url[query + 1..url.len()].clone().split("&") {
+        out.push(if first { "?" } else { "&" })
+        first = false
+        let eq = part.find("=") ?? part.len()
+        out.push(if eq < part.len() && is_secret(part[0..eq]) { "${part[0..eq]}=$HIDDEN" } else { part.clone() })
+    }
+    out
+}

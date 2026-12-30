@@ -1,0 +1,106 @@
+/// A JSON text with an index of its parts, for files that are too large to copy pieces of. A part is a number.
+namespace transfuse
+
+/// One part: where its text is, where its name is if it has one, what is in it and what comes after it.
+/// No part comes before the root, so 0 stands for nothing in `first` and `next`.
+@derive(Copy)
+priv struct Leaf { a: u64, b: u64, name_a: u64 = 0, name_b: u64 = 0, first: u64 = 0, next: u64 = 0 }
+
+pub struct Tree { text: str = "", all: Vec<Leaf> = [] }
+
+pub const TREE_ROOT: u64 = 0
+
+pub fn Tree.of(text: str) -> Option<Tree> {
+    let t = Tree { text: text.clone() }
+    let end = t.read(past_space(text, 0), 0)?
+    if past_space(text, end) != text.len() { return .None }
+    .Some(t)
+}
+
+/// Reads the part that starts at `at`, and says where it ends.
+priv fn Tree.read(mut t: Tree, at: u64, deep: u64) -> Option<u64> {
+    if at >= t.text.len() || deep > 200 { return .None }
+    let me = t.all.len()
+    t.all.push(Leaf { a: at, b: at })
+    let b = t.text.byte(at)
+    let i = at + 1
+    if b == 34 { i = past_text(t.text, at)? } else if b == 123 || b == 91 {
+        let close = b + 2
+        let last: u64 = 0
+        i = past_space(t.text, i)
+        while i < t.text.len() && t.text.byte(i) != close {
+            if last > 0 {
+                if t.text.byte(i) != 44 { return .None }
+                i = past_space(t.text, i + 1)
+            }
+            let (name_a, name_b) = (i, i)
+            if b == 123 {
+                name_b = past_text(t.text, i)?
+                i = past_space(t.text, name_b)
+                if i >= t.text.len() || t.text.byte(i) != 58 { return .None }
+                i = past_space(t.text, i + 1)
+            }
+            let child = t.all.len()
+            i = past_space(t.text, t.read(i, deep + 1)?)
+            t.all[child].name_a = name_a
+            t.all[child].name_b = name_b
+            if last > 0 { t.all[last].next = child } else { t.all[me].first = child }
+            last = child
+        }
+        if i >= t.text.len() { return .None }
+        i += 1
+    } else {
+        // A number, or `true`, `false` or `null`.
+        if b != 45 && (b < 48 || b > 57) && b != 116 && b != 102 && b != 110 { return .None }
+        while i < t.text.len() && (word_byte(t.text.byte(i)) || t.text.byte(i) == 43 || t.text.byte(i) == 45 || t.text.byte(i) == 46) { i += 1 }
+    }
+    t.all[me].b = i
+    .Some(i)
+}
+
+/// The parts of a list or an object, in their order.
+pub fn Tree.kids(t: Tree, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = t.all[n].first
+    while i > 0 { out.push(i); i = t.all[i].next }
+    out
+}
+
+/// The member `name` of an object. If there is more than one, the last counts.
+pub fn Tree.get(t: Tree, n: u64, name: str) -> Option<u64> {
+    let out: Option<u64> = .None
+    if !t.is_object(n) { return out }
+    let i = t.all[n].first
+    while i > 0 {
+        let raw = t.text[t.all[i].name_a + 1..t.all[i].name_b - 1]
+        if raw == name || (raw.contains("\\") && t.name(i) == name) { out = .Some(i) }
+        i = t.all[i].next
+    }
+    out
+}
+
+pub fn Tree.name(t: Tree, n: u64) -> str { unescape(t.text[t.all[n].name_a..t.all[n].name_b]) }
+
+/// The JSON of a part.
+pub fn Tree.json(t: Tree, n: u64) -> str { t.text[t.all[n].a..t.all[n].b].clone() }
+
+pub fn Tree.is_object(t: Tree, n: u64) -> bool { t.text.byte(t.all[n].a) == 123 }
+pub fn Tree.is_list(t: Tree, n: u64) -> bool { t.text.byte(t.all[n].a) == 91 }
+
+/// A text without its quotes, or a number or a boolean the way it is written. Other parts are empty.
+pub fn Tree.plain(t: Tree, n: u64) -> str {
+    match t.text.byte(t.all[n].a) {
+        34 => unescape(t.text[t.all[n].a..t.all[n].b])
+        123 | 91 | 110 => ""
+        _ => t.json(n)
+    }
+}
+
+/// The member `name` as text.
+pub fn Tree.text_in(t: Tree, n: u64, name: str) -> str { if t.get(n, name) is .Some(m) { t.plain(m) } else { "" } }
+
+priv fn unescape(json: str) -> str {
+    if !json.contains("\\") { return if json.len() < 2 { "" } else { json[1..json.len() - 1].clone() } }
+    let read: Option<str> = try std.json.decode<str>(json)
+    read ?? ""
+}

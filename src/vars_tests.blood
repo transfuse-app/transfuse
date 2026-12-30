@@ -1,0 +1,36 @@
+namespace transfuse
+
+test "values are filled in where they belong" {
+    provide { std.sys.MemFs } {
+        replace_file("/box/variables.env", "a=1\nb=1\nc=1\nd=1\n# off=1\nempty=\nform=x y&{{a}}\n")?
+        replace_file("/box/S/variables.env", "b=2\nc=2\nd=2\n")?
+        replace_file("/box/E.env", "c=3\nd=3\nurl = http://x.test/?q=1 \n")?
+        replace_file("/box/S/T/variables.env", "d=4\n")?
+        let ask = Request { url: "{{a}}{{b}}{{ c }}{{d}}" }
+        assert filled("/box", "S/T/x", "E", ask).0.url == "1234"
+        assert filled("/box", "S/x", "E", ask).0.url == "1233"
+        assert filled("/box", "S/x", "", ask).0.url == "1222"
+        assert filled("/box", "x", "E", ask).0.url == "1133"
+        assert filled("/box", "x", "E", Request { url: "{{url}}" }).0.url == "http://x.test/?q=1"
+
+        // Only a form gets escaped values. A body can have brackets of its own.
+        let form = Request { headers: "Content-Type: application/x-www-form-urlencoded", body: "k={{form}}" }
+        assert filled("/box", "x", "", form).0.body == "k=x%20y%261"
+        let (r, missing) = filled("/box", "x", "", Request { body: "{{form}} {{nope}}" })
+        assert r.body == "x y&1 {{nope}}" && missing is .None
+        assert filled("/box", "x", "", Request { url: "{{empty}}" }).1 == .Some("empty")
+        assert filled("/box", "x", "", Request { headers: "A: b\nB: {{off}}" }).1 == .Some("off")
+        assert filled("/box", "x", "", Request { headers: "# B: {{off}}" }).1 is .None
+        assert envs_in("/box") == ["E"] && chosen_env("/box") == ""
+        choose_env("/box", "Gone")?
+        assert chosen_env("/box") == ""
+    }
+}
+
+test "names become folders and files that a disk can hold" {
+    assert clean_folder(" Shop / ../Users. /a:b") == "Shop/Users/a b" && clean_folder("/") == "" && clean_folder("..") == ""
+    assert split_name("a/b/c") == ("a/b", "c") && split_name("c") == ("", "c")
+    assert folders_of("a/b/c") == ["a", "a/b"] && folders_of("c").is_empty()
+    assert free_env(["Local"], "local", "") == "local 2" && free_env(["Local"], "local", "Local") == "local"
+    assert free_env([], "Variables", "") == "Variables 2" && free_env([], "/", "") == "Environment"
+}

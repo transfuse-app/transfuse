@@ -1,0 +1,188 @@
+/// Sends real requests to `tests/server.py`. Start it and set `TRANSFUSE_LIVE=1` to run this.
+namespace transfuse
+
+priv const AT: str = "http://127.0.0.1:8765"
+
+priv fn send(r: Request) -> Reply needs { std.sys.Process } fails { std.sys.IoError } { send_with(r, "")? }
+
+fn send_with(r: Request, more: str) -> Reply needs { std.sys.Process } fails { std.sys.IoError } {
+    let w = Wire.start_with(r, more)?
+    while !w.pump() {}
+    Wire.finish(move w)
+}
+
+test "real requests and replies" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let r = send(Request { url: "$AT/a?x=[1]", headers: "X-A: é \"q\"" })?
+        assert r.error == "" && r.status == 200 && r.micros > 0
+        assert r.header("content-type") == "application/json"
+        let .Some((text, _)) = r.readable() else { assert false; return }
+        assert text.starts_with("{\n  \"method\": \"GET\",\n  \"path\": \"/a?x=[1]\",")
+
+        let body = "{\"a\": \"日本 \\\\ \\\"\",\n\t\"b\": 1}\r\n"
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let r = send(Request { method: method.clone(), url: "$AT/x", body: body.clone() })?
+            let got = std.json.decode_value_bytes(r.body, 9)?
+            assert text_of(got, "method") == method && text_of(got, "body") == body
+        }
+        let head = send(Request { method: "HEAD", url: "$AT/x" })?
+        assert head.status == 200 && head.body.is_empty() && head.header("content-type") == "application/json"
+
+        let moved = send(Request { url: "$AT/moved" })?
+        assert moved.status == 200 && moved.head.contains(" 200 ") && !moved.head.contains(" 302 ")
+        assert send(Request { method: "PUT", url: "$AT/moved" })?.status == 302
+        assert send(Request { url: "$AT/teapot" })?.status == 418
+        assert send(Request { url: "$AT/gzip" })?.body[0] == 123
+        let bytes = send(Request { url: "$AT/binary" })?.body
+        assert bytes.len() == 256 && bytes[10] == 10 && bytes[13] == 13 && bytes[255] == 255
+        assert send(Request { url: "$AT/big" })?.body.len() == 3_900_003
+
+        let w = Wire.start(Request { url: "$AT/a" })?
+        Wire.drop(move w)
+    }
+}
+
+priv fn sign_config_for(grant: str, more: str) -> Request {
+    Request { url: "$AT/x", headers: "Authorization: OAuth2 grant=$grant token_url=$AT/oauth/token client_id=me $more" }
+}
+
+/// Does what a person does in the browser: opens the page and goes where it leads.
+priv fn browse(page: str) -> Wire needs { std.sys.Process } fails { std.sys.IoError } { Wire.start(Request { url: page.clone() })? }
+
+test "real sign-ins" {
+    provide { Keys, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        assert send(Request { url: "$AT/digest", headers: "Authorization: Digest ann:p w" })?.status == 200
+        let post = send(Request { method: "POST", url: "$AT/digest", headers: "Authorization: Digest ann:p w", body: "hello" })?
+        assert post.status == 200 && std.text.from_utf8_lossy(post.body).contains("\"body\": \"hello\"") && post.header("www-authenticate") == ""
+        assert send(Request { url: "$AT/digest", headers: "Authorization: Digest ann:no" })?.status == 401
+        assert std.text.from_utf8_lossy(send(Request { url: "$AT/x", headers: "Authorization: NTLM D\\u:p" })?.body).contains(if std.os.target() == .Windows { "\"Negotiate TlRM" } else { "\"NTLM TlRM" })
+        assert std.text.from_utf8_lossy(send(Request { url: "$AT/x", headers: "Authorization: AWS key=AK secret=SK region=r1 service=s3" })?.body).contains("AWS4-HMAC-SHA256 Credential=AK/")
+
+        // With the client's own name and secret, in the header and in the body.
+        for more in ["client_secret=s", "client_secret=s client_auth=body"] {
+            let r = sign_config_for("client_credentials", more)
+            let .Some(want) = signed("/box", r, now_s()).1 else { assert false; return }
+            assert sign_in_now("/box", want) is .None
+            assert std.text.from_utf8_lossy(send(signed("/box", r, now_s()).0)?.body).contains("\"Bearer client_credentials-1\"")
+        }
+        let .Some(want) = signed("/box", sign_config_for("client_credentials", "client_secret=no"), now_s()).1 else { assert false; return }
+        assert sign_in_now("/box", want) == .Some("The sign-in didn't work. Wrong secret")
+        let .Some(want) = signed("/box", sign_config_for("password", "client_secret=s username=ann password=\"p w\""), now_s()).1 else { assert false; return }
+        assert sign_in_now("/box", want) is .None
+
+        // With the browser. A stranger's visit to the callback changes nothing.
+        let r = sign_config_for("authorization_code", "auth_url=$AT/oauth/authorize audience=\"a&b\"")
+        let .Some(want) = signed("/box", r, now_s()).1 else { assert false; return }
+        assert sign_in_now("/box", want) is .Some(why) && why.starts_with("The user has to sign in")
+        let i = SignIn.open(want, true)
+        assert i.trouble == "" && i.page.contains("audience=a%26b") && i.page.contains("code_challenge_method=S256")
+        defer SignIn.drop(move i)
+        let bad = browse("http://localhost:8425/callback?code=evil&state=1")?
+        let bad_done = false
+        let end = now_ms() + 10_000
+        while !bad_done && now_ms() < end { assert i.pump("/box", true) is .None; bad_done = bad.pump() }
+        assert Wire.finish(move bad).status == 404
+        let page = browse(i.page)?
+        let page_done = false
+        let done: Option<Result<(), str>> = .None
+        while !(page_done && done is .Some(_)) && now_ms() < end {
+            if !page_done { page_done = page.pump() }
+            if done is .None { done = i.pump("/box", true) }
+        }
+        assert std.text.from_utf8_lossy(Wire.finish(move page).body).contains("You can close this tab")
+        assert done is .Some(.Ok(_))
+        assert std.text.from_utf8_lossy(send(signed("/box", r, now_s()).0)?.body).contains("\"Bearer authorization_code-1\"")
+
+        // Later it is renewed without the browser, and with it if the service no longer agrees.
+        expire_token("/box", r)
+        let .Some(want) = signed("/box", r, now_s()).1 else { assert false; return }
+        assert want.refresh == "again" && sign_in_now("/box", want) is .None
+        assert signed("/box", r, now_s()).0.headers == "Authorization: Bearer refresh_token-1"
+        want.refresh = "old"
+        assert sign_in_now("/box", want) is .Some(why) && why.starts_with("The user has to sign in")
+    }
+}
+
+test "real files and forms" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let dir = std.sys.Env.var("RUNNER_TEMP") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let path = std.path.join(dir, "transfuse \"é, ;1.txt".replace("\"", if WINDOWS { "" } else { "\"" }))
+        std.sys.Fs.write(path, std.bytes.of_str("line 1\r\n日本"))?
+        for method in ["POST", "PUT"] {
+            let r = Request { method: method.clone(), url: "$AT/x", headers: "Content-Type: multipart/form-data", body: "a=\"@b;type=x\"\nf=@$path" }
+            let r = filled("/nowhere", "r", "", r).0
+            assert r.lost_file() is .None
+            let got = std.json.decode_value_bytes(send(r)?.body, 9)?
+            let body = text_of(got, "body")
+            assert text_of(got, "method") == method && text_of(member(got, "headers"), "Content-Type").starts_with("multipart/form-data; boundary=")
+            assert body.contains("name=\"a\"\r\n\r\n@b;type=x\r\n") && body.contains("name=\"f\"; filename=") && body.contains("\r\n\r\nline 1\r\n日本\r\n")
+        }
+        let r = filled("/nowhere", "r", "", Request { method: "PUT", url: "$AT/x", body: "< $path" }).0
+        let got = std.json.decode_value_bytes(send(r)?.body, 9)?
+        assert text_of(got, "body") == "line 1\r\n日本" && text_of(member(got, "headers"), "Content-Type") == "application/octet-stream"
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "a real GraphQL request" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let r = Request { method: "POST", url: "$AT/graphql" }.with_graph(Graph { query: "query A { a(b: \"é\\n\") }\nquery B { b }", vars: "{\"id\": 1}", op: "B" })
+        let got = std.json.decode_value_bytes(send(filled("/nowhere", "r", "", r).0)?.body, 9)?
+        let sent = std.json.decode_value_bytes(std.bytes.of_str(text_of(got, "body")), 9)?
+        assert text_of(got, "method") == "POST" && text_of(member(got, "headers"), "Content-Type") == "application/json"
+        assert text_of(sent, "query") == "query A { a(b: \"é\\n\") }\nquery B { b }" && text_of(sent, "operationName") == "B" && member(sent, "variables").encode() == "{\"id\":1}"
+    }
+}
+
+/// What a shell gets back for a command that was copied.
+test "a copied curl command works in a shell" {
+    provide { std.sys.Host } {
+        if WINDOWS || std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        for body in ["{\"a\": \"it's \\n $$HOME `é` !\"}", "line 1\n\\ 'two'"] {
+            let r = Request { method: "POST", url: "$AT/x?a=[1]&b={2}", headers: "X-A: 'q' \"r\" $$1", body: body.clone() }
+            let child = std.sys.spawn_io(std.sys.argv_command(["/bin/sh", "-c", "${r.to_curl()} -s"]), std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+            let p = Picker { child: move child, out: std.bytes.Bytes.new() }
+            while !p.pump() { std.sys.Clock.sleep(std.time.millis(5)) }
+            let got = std.json.decode_value_bytes(std.bytes.of_str(Picker.finish(move p) ?? ""), 9)?
+            assert text_of(got, "body") == body && text_of(got, "path") == "/x?a=[1]&b={2}" && text_of(member(got, "headers"), "X-A") == "'q' \"r\" $$1"
+            // The app sends the same.
+            let sent = std.json.decode_value_bytes(send(r)?.body, 9)?
+            assert text_of(sent, "body") == body && text_of(member(sent, "headers"), "Content-Type") == text_of(member(got, "headers"), "Content-Type")
+        }
+    }
+}
+
+test "a real stream shows its events as they come" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let kinds: Vec<(str, Vec<str>)> = [("/events", ["{\"n\": 1}", "é\ntwo", "done [DONE]"]), ("/events/broken", ["{\"n\": 1}", "é\ntwo"]), ("/events/forever", ["{\"n\": 1}", "é\ntwo"])]
+        for (path, want) in kinds {
+            let w = Wire.start(Request { url: "$AT$path" })?
+            let e = Events {}
+            let out: Vec<str> = []
+            let began = now_ms()
+            let first: u64 = 0
+            let over = false
+            while !over && out.len() < (if path == "/events/forever" { 2 } else { 9 }) && now_ms() < began + 5000 {
+                over = w.pump()
+                let .Some((_, at)) = w.head() else { continue }
+                if e.at == 0 { e.at = at }
+                e.read(w.out, over, mut out)
+                if first == 0 && !out.is_empty() { first = now_ms() }
+            }
+            // The first one shows before the others are there.
+            assert out == want && now_ms() >= first + 100
+            let .Some(r) = w.so_far(5) else { assert false; return }
+            assert r.status == 200 && r.is_stream() && std.text.from_utf8_lossy(r.body).starts_with(": hello\n\nid: 1\n")
+            Wire.drop(move w)
+        }
+        let w = Wire.start(Request { url: "$AT/users" })?
+        while !w.pump() {}
+        assert w.so_far(5) is .None
+        Wire.drop(move w)
+    }
+}

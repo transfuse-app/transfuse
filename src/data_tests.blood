@@ -1,0 +1,61 @@
+namespace transfuse
+
+/// Rows as `a=1|b=2;a=3|b=4`, or what is wrong.
+priv fn shown(got: Result<Vec<Vec<Pair>>, str>) -> str {
+    match got {
+        .Err(why) => why.clone()
+        .Ok(rows) => {
+            let out: Vec<str> = []
+            for row in rows {
+                let one: Vec<str> = []
+                for p in row { one.push("${p.name}=${p.value}") }
+                out.push(std.text.join(one, "|"))
+            }
+            std.text.join(out, ";")
+        }
+    }
+}
+
+test "CSV rows come with quotes, commas and line breaks" {
+    assert shown(csv_rows("a, b\n1,2\n3,4")) == "a=1|b=2;a=3|b=4"
+    assert shown(csv_rows("a,b\r\n\"x, \"\"y\"\"\",\"l1\r\nl2\"\r\n\r\n,\r\n")) == "a=x, \"y\"|b=l1\r\nl2;a=|b="
+    assert shown(csv_rows("a\n\"\"\n\n日本\n")) == "a=;a=日本"
+    assert shown(csv_rows("a,,b,\n1,x,2,\n")) == "a=1|b=2"
+    assert shown(csv_rows("a,b\n5\" pipe, 2 ")) == "a=5\" pipe|b= 2 "
+    assert shown(csv_rows("a,b\n\"x\ny\",1\n1\n")) == "Line 4 has 1 of the 2 columns."
+    assert shown(csv_rows("a\n1\n\"b\nc")) == "The quotes that start in line 3 don't end."
+    assert shown(csv_rows("a,a\n1,2")) == "Two columns have the name a."
+    assert shown(csv_rows("")) == ""
+}
+
+test "a data file is read by its kind, up to a limit" {
+    provide { std.sys.MemFs } {
+        replace_file("/d.csv", "\u{FEFF}a,b\r\n1,2\r\n")?
+        assert shown(read_data("/d.csv")) == "a=1|b=2"
+        replace_file("/d.JSON", "\u{FEFF}[{\"a\":\"x\",\"n\":1.50,\"t\":true,\"z\":null,\"l\":[1,{\"b\":2}]},{}]")?
+        assert shown(read_data("/d.JSON")) == "a=x|n=1.50|t=true|z=null|l=[1,{\"b\":2}];"
+        for (text, why) in [("{\"a\":1}", "The JSON has to be a list"), ("[1]", "Item 1 of the list isn't"), ("[", "The file isn't correct"), ("[]", "The file has no rows.")] {
+            replace_file("/e.json", text)?
+            assert shown(read_data("/e.json")).starts_with(why)
+        }
+        replace_file("/e.csv", "a\n")?
+        assert shown(read_data("/e.csv")).starts_with("The file has no rows below") && shown(read_data("/no.csv")).starts_with("The file isn't there")
+        std.sys.Fs.write("/e.csv", [97u8, 10u8, 255u8, 254u8])?
+        assert shown(read_data("/e.csv")).starts_with("The file can't be read")
+        replace_file("/e.csv", "a\n${std.text.repeat("1\n", ROWS_MAX + 1)}")?
+        assert shown(read_data("/e.csv")).starts_with("The file has 10001 rows")
+    }
+}
+
+test "a row wins over an older value, and is filled in as it is" {
+    provide { std.sys.MemFs } {
+        replace_file("/box/variables.env", "a=file\nb=file\n")?
+        let c = Carry {}
+        c.vals.insert("a", "$FROM_REPLY old")
+        let c = c.with_row([Pair { name: "a", value: "{{b}}" }, Pair { name: "b", value: "" }])
+        assert filled_with("/box", "x", "", c.vals, Request { url: "u/{{a}}/{{b}}" }).0.url == "u/{{b}}/"
+        // A reply in the same row is newer.
+        c.take([Rule { name: "a", from: "[0]" }], Reply { status: 200, body: std.bytes.of_str("[7]") })
+        assert filled_with("/box", "x", "", c.vals, Request { url: "{{a}}" }).0.url == "7"
+    }
+}

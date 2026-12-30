@@ -1,0 +1,95 @@
+/// The certificates that say who the user is, each for one host. The list is in a file beside the saved requests,
+/// as plain text with the passphrases. The certificates and keys stay where they are, and only curl reads them.
+/// Nothing but the Settings page writes this file, so an import or an AI tool can't point it at one.
+namespace transfuse
+
+@derive(std.Json, Eq)
+pub struct Cert { host: str = "", file: str = "", key: str = "", pass: str = "" }
+
+/// One JSON object a line.
+priv const CERTS: str = ".certificates"
+
+pub fn certs_in(folder: str) -> Vec<Cert> needs { std.sys.Fs } {
+    let out: Vec<Cert> = []
+    for line in (read_text(std.path.join(folder, CERTS)) ?? "").lines() {
+        let one: Option<Cert> = try std.json.decode<Cert>(line)
+        if one is .Some(c) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Says whether that worked.
+pub fn keep_certs(folder: str, list: Vec<Cert>) -> bool needs { std.sys.Fs } {
+    let text = ""
+    for c in list { text.push("${std.json.encode(c)}\n") }
+    keep_private(std.path.join(folder, CERTS), text)
+}
+
+/// The host and port of a web address, or nothing if there is any doubt about where curl would go.
+fn place_of(url: str) -> Option<(str, str)> {
+    let low = low(url.trim())
+    let start: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return .None }
+    let end = low.len()
+    for stop in ["/", "?", "#"] { end = std.num.min(end, low.find_from(stop, start) ?? end) }
+    let host = low[start..end].clone()
+    // A name and password come first, as in `https://api.test:x@other.test`.
+    let parts = host.split("@")
+    if parts.len() > 2 || host.contains("\\") || host.contains("%") { return .None }
+    host = parts[parts.len() - 1].clone()
+    let port = if start == 8 { "443" } else { "80" }
+    let from_ = if host.starts_with("[") { host.find("]") ?? 0 } else { 0 }
+    if (try host.find_from(":", from_)) is .Ok(i) { port = host[i + 1..host.len()].clone(); host = host[0..i].clone() }
+    if host.is_empty() { .None } else { .Some((host, port)) }
+}
+
+/// Whether what the user typed as the host of a certificate is where `url` goes. Without a port it is for every port.
+fn is_for(typed: str, url: str) -> bool {
+    let typed = low(typed).trim().clone()
+    let whole = if typed.contains("://") { typed } else { "https://$typed" }
+    let (Some((host, port)), Some((to, to_port))) = (place_of(whole), place_of(url)) else { return false }
+    let any = !whole.contains("$host:")
+    host == to && (any || port == to_port)
+}
+
+priv fn is_p12(path: str) -> bool { low(path).ends_with(".p12") || low(path).ends_with(".pfx") }
+
+/// The part of curl's settings with the certificate for an address, or why it can't be used.
+fn cert_config(folder: str, url: str) -> Result<str, str> needs { std.sys.Fs } {
+    for c in certs_in(folder) {
+        if !is_for(c.host, url) { continue }
+        if c.file.is_empty() { return .Err("Not sent. The certificate for ${c.host} in Settings has no file.") }
+        // The curl of Windows leaves this to Windows, which doesn't read other files.
+        if WINDOWS && !is_p12(c.file) { return .Err("Not sent. On Windows, a client certificate has to be a .p12 or .pfx file. Choose one in Settings.") }
+        let key = if is_p12(c.file) { "" } else { c.key.clone() }
+        for path in [c.file.clone(), key.clone()] {
+            if !path.is_empty() && !(std.sys.Fs.exists(path) catch { _ => false }) { return .Err("Not sent. $path is gone. Choose the certificate for ${c.host} again in Settings.") }
+        }
+        let out = ""
+        // See `with_key`.
+        if WINDOWS {
+            out.push("$TO_LOAD${std.json.encode(c)}\nno-location\n")
+            return .Ok(out)
+        }
+        setting(mut out, "cert", cert_path(c.file))
+        if is_p12(c.file) { out.push("cert-type = \"P12\"\n") }
+        if !key.is_empty() { setting(mut out, "key", key) }
+        // Without one, curl would ask for it in a terminal that nobody sees. It can't be empty.
+        if !c.pass.is_empty() { setting(mut out, "pass", c.pass) } else if !is_p12(c.file) { setting(mut out, "pass", " ") }
+        // Curl would show the certificate to every server that a redirect leads to.
+        out.push("no-location\n")
+        return .Ok(out)
+    }
+    .Ok("")
+}
+
+/// Curl takes what is after a colon for the passphrase, but knows the one after a drive's letter.
+fn cert_path(path: str) -> str {
+    let drive: u64 = if WINDOWS && path.len() > 2 && path.byte(1) == 58 { 2 } else { 0 }
+    "${path[0..drive]}${path[drive..path.len()].clone().replace("\\", "\\\\").replace(":", "\\:")}"
+}
+
+/// What the settings add to a request to `url`: the proxy and the certificate. Or why nothing can be sent.
+pub fn route_config(folder: str, r: Request) -> Result<str, str> needs { std.sys.Fs } {
+    let way = match proxy_config(folder) { .Ok(text) => text, .Err(why) => return .Err(why) }
+    match cert_config(folder, r.address()) { .Ok(text) => .Ok("$way$text"), .Err(why) => .Err(why) }
+}

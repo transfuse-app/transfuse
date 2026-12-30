@@ -1,0 +1,350 @@
+/// Rows of names and values: the query of an address, and the two kinds of form a body can be.
+/// The rows are only a way to look at the address and the body, which stay the text that is kept.
+namespace transfuse
+
+/// How a body is made. `Parts` is a form that can have files, with one `name=value` or `name=@/path` a line.
+/// `File` is a body that comes from a file, kept as `< /path`.
+@derive(Copy, Eq)
+pub enum Shape { Text, Form, Parts, File, Graph }
+
+pub const SHAPES: [str; 5] = ["Text", "Form", "Form with files", "File", "GraphQL"]
+
+pub fn shape_at(i: u64) -> Shape { match i { 1 => .Form, 2 => .Parts, 3 => .File, 4 => .Graph, _ => .Text } }
+
+@derive(Copy, Eq)
+pub enum Table { Query, Form, Parts }
+
+@derive(Eq)
+pub struct Row { name: str = "", value: str = "", file: bool = false }
+
+priv const FORM_TYPE: str = "application/x-www-form-urlencoded"
+priv const PARTS_TYPE: str = "multipart/form-data"
+/// Rows that are off stay with the request as header lines that aren't sent.
+priv const OFF_QUERY: str = "# query: "
+priv const QUERY_ORDER: str = "# query order: "
+priv const OFF_FORM: str = "# form: "
+
+priv fn is_type_line(line: str) -> bool { same_name(line[0..(line.find(":") ?? 0)].trim(), "content-type") }
+
+/// The content type that the headers set, or nothing.
+pub fn type_in(headers: str) -> str {
+    for line in headers.lines() { if is_type_line(line) { return line[(line.find(":") ?? 0) + 1..line.len()].trim().clone() } }
+    ""
+}
+
+/// The headers with another content type, or without one.
+pub fn with_type(headers: str, kind: str) -> str {
+    let out: Vec<str> = []
+    let done = kind.is_empty()
+    for line in headers.lines() {
+        if !is_type_line(line) { out.push(line.clone()); continue }
+        if !done { out.push("Content-Type: $kind") }
+        done = true
+    }
+    if !done { out.push("Content-Type: $kind") }
+    std.text.join(out, "\n")
+}
+
+pub fn Request.shape(r: Request) -> Shape {
+    let kind = low(type_in(r.headers))
+    // With a boundary, the user wrote the parts by hand.
+    if kind.starts_with(PARTS_TYPE) && !kind.contains("boundary=") { return .Parts }
+    if kind.starts_with(FORM_TYPE) { return .Form }
+    if is_marked(r.headers) && graph_in(r.body) is .Some(_) { return .Graph }
+    if r.body.starts_with("< ") && !r.body.trim().contains("\n") { .File } else { .Text }
+}
+
+/// The path of a body that comes from a file.
+pub fn Request.upload_path(r: Request) -> str { r.body[std.num.min(2, r.body.len())..r.body.len()].trim().clone() }
+
+/// Where the query of an address starts, after the `?`, and where it ends.
+priv fn query_span(url: str) -> (u64, u64) {
+    let end = url.find("#") ?? url.len()
+    let at = url.find("?") ?? end
+    (std.num.min(at + 1, end), end)
+}
+
+priv fn filled_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() { if !line.trim().is_empty() { out.push(trim_cr(line)) } }
+    out
+}
+
+/// The rows the way they are written, and the ones that are off.
+priv fn Request.pieces(r: Request, table: Table) -> (Vec<str>, Vec<str>) {
+    let on: Vec<str> = []
+    let off: Vec<str> = []
+    if table is .Parts {
+        for line in filled_lines(r.body) { if line.starts_with("# ") { off.push(line[2..line.len()].clone()) } else { on.push(line.clone()) } }
+        return (on, off)
+    }
+    let text = r.body.clone()
+    let mark = OFF_FORM
+    if table is .Query {
+        let (a, b) = query_span(r.url)
+        text = r.url[a..b].clone()
+        mark = OFF_QUERY
+    }
+    if !text.is_empty() { on = text.split("&") }
+    for line in r.headers.lines() { if line.starts_with(mark) { off.push(line[mark.len()..line.len()].clone()) } }
+    (on, off)
+}
+
+fn Request.with_pieces(r: Request, table: Table, on: Vec<str>, off: Vec<str>) -> Request {
+    let out = r.clone()
+    let blank = if table is .Parts { "=" } else { "" }
+    let on = on.clone()
+    while !on.is_empty() && on[on.len() - 1] == blank { let _ = try on.remove(on.len() - 1) }
+    if table is .Parts {
+        for line in off { on.push("# $line") }
+        out.body = std.text.join(on, "\n")
+        return out
+    }
+    let mark = if table is .Query { OFF_QUERY } else { OFF_FORM }
+    let lines: Vec<str> = []
+    for line in r.headers.lines() { if !line.starts_with(mark) { lines.push(line.clone()) } }
+    for piece in off { lines.push("$mark$piece") }
+    out.headers = std.text.join(lines, "\n")
+    let text = std.text.join(on, "&")
+    if table is .Form { out.body = text; return out }
+    let (a, b) = query_span(r.url)
+    let before = r.url[0..a].clone()
+    if before.ends_with("?") { before = before[0..a - 1].clone() }
+    out.url = "$before${if text.is_empty() { "" } else { "?" }}$text${r.url[b..r.url.len()]}"
+    out
+}
+
+/// A value in quotes, if it would be read as something else without them.
+priv fn quoted(text: str) -> str {
+    if !text.starts_with("@") && !text.starts_with("\"") && !text.starts_with("#") && !text.contains("\n") && !text.contains("\r") && text.trim() == text { return text.clone() }
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")}\""
+}
+
+/// What is in the quotes that `text` starts with, and where they end.
+priv fn unquoted(text: str) -> (str, u64) {
+    let out = ""
+    let at: u64 = 1
+    let from_: u64 = 1
+    while at < text.len() && text.byte(at) != 34 {
+        if text.byte(at) == 92 && at + 1 < text.len() {
+            out.push(text[from_..at])
+            at += 1
+            from_ = at
+            if text.byte(at) == 'n' { out.push("\n"); from_ = at + 1 }
+            if text.byte(at) == 'r' { out.push("\r"); from_ = at + 1 }
+        }
+        at += 1
+        while !text.is_char_boundary(at) { at += 1 }
+    }
+    let end = std.num.min(at, text.len())
+    out.push(text[std.num.min(from_, end)..end])
+    (out, std.num.min(end + 1, text.len()))
+}
+
+priv fn unescaped(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, text)
+    out
+}
+
+priv fn row_of(piece: str, table: Table) -> Row {
+    if table is .Parts {
+        let name = ""
+        let at: u64 = 0
+        if piece.starts_with("\"") { let (text, end) = unquoted(piece); name = text; at = end }
+        let eq = piece.find_from("=", at) ?? piece.len()
+        if at == 0 { name = piece[0..eq].trim().clone() }
+        let value = piece[std.num.min(eq + 1, piece.len())..piece.len()].clone()
+        if value.starts_with("@") { return Row { name, value: value[1..value.len()].clone(), file: true } }
+        if value.starts_with("\"") { value = unquoted(value).0 }
+        return Row { name, value }
+    }
+    let eq = piece.find("=") ?? piece.len()
+    Row { name: unescaped(piece[0..eq]), value: unescaped(piece[std.num.min(eq + 1, piece.len())..piece.len()]) }
+}
+
+priv fn piece_of(row: Row, table: Table) -> str {
+    // Curl ends the name of a part at the first `=`.
+    if table is .Parts { return "${quoted(row.name.replace("=", ""))}=${if row.file { "@${row.value.replace("\n", "")}" } else { quoted(row.value) }}" }
+    if row.name.is_empty() && row.value.is_empty() { "" } else { "${escaped(row.name)}=${escaped(row.value)}" }
+}
+
+/// The rows that are sent, and the ones that are off.
+pub fn Request.rows(r: Request, table: Table) -> (Vec<Row>, Vec<Row>) {
+    let (on, off) = r.pieces(table)
+    let a: Vec<Row> = []
+    let b: Vec<Row> = []
+    for p in on { a.push(row_of(p, table)) }
+    for p in off { b.push(row_of(p, table)) }
+    (a, b)
+}
+
+/// Each sign stands for one query row. Keep the pieces themselves in the address
+/// and the usual # query: lines so older copies can still read them.
+pub fn Request.query_order(r: Request, on: u64, off: u64) -> Vec<bool> {
+    let order: Vec<bool> = []
+    let (a, b) = (on, off)
+    if off > 0 {
+        for line in r.headers.lines() {
+            if !line.starts_with(QUERY_ORDER) { continue }
+            for c in line[QUERY_ORDER.len()..line.len()].chars() {
+                if c == '+' && a > 0 { order.push(true); a -= 1 }
+                if c == '-' && b > 0 { order.push(false); b -= 1 }
+            }
+            break
+        }
+    }
+    // Old files list the rows that are off last. Also allow edits in the address bar.
+    for _ in 0..a { order.push(true) }
+    for _ in 0..b { order.push(false) }
+    order
+}
+
+/// Walk both lists in display order, switching or removing just the chosen row.
+/// Keep the original encoded text even when two names or values are identical.
+priv fn Request.change_query(r: Request, on: Vec<str>, off: Vec<str>, live: bool, i: u64, remove: bool) -> Request {
+    if (live && i >= on.len()) || (!live && i >= off.len()) { return r.clone() }
+    let keep: Vec<str> = []
+    let skip: Vec<str> = []
+    let signs = ""
+    let (a, b) = (0u64, 0u64)
+    for enabled in r.query_order(on.len(), off.len()) {
+        let index = if enabled { a } else { b }
+        if enabled { a += 1 } else { b += 1 }
+        let chosen = enabled == live && index == i
+        if chosen && remove { continue }
+        let piece = if enabled { on[index].clone() } else { off[index].clone() }
+        if enabled != chosen { keep.push(move piece); signs.push("+") }
+        else { skip.push(move piece); signs.push("-") }
+    }
+    let out = r.with_pieces(.Query, keep, skip)
+    let lines: Vec<str> = []
+    for line in out.headers.lines() { if !line.starts_with(QUERY_ORDER) { lines.push(line.clone()) } }
+    if !skip.is_empty() { lines.push("$QUERY_ORDER$signs") }
+    out.headers = std.text.join(lines, "\n")
+    out
+}
+
+/// The request with another row at `i`, or without that row. One place after the last is a new row.
+/// The other rows stay the way they were written.
+pub fn Request.with_row(r: Request, table: Table, live: bool, i: u64, row: Option<Row>) -> Request {
+    let (on, off) = r.pieces(table)
+    if table is .Query && row is .None && !off.is_empty() { return r.change_query(on, off, live, i, true) }
+    if live { place(mut on, i, row, table) } else { place(mut off, i, row, table) }
+    r.with_pieces(table, on, off)
+}
+
+priv fn place(mut list: Vec<str>, i: u64, row: Option<Row>, table: Table) {
+    if row is .Some(row) {
+        if i < list.len() { list[i] = piece_of(row, table) } else { list.push(piece_of(row, table)) }
+    } else if i < list.len() {
+        let _ = try list.remove(i)
+    }
+}
+
+/// Turns a row on or off.
+pub fn Request.flipped(r: Request, table: Table, live: bool, i: u64) -> Request {
+    let (on, off) = r.pieces(table)
+    if table is .Query { return r.change_query(on, off, live, i, false) }
+    if live && i < on.len() { off.push(on[i].clone()); let _ = try on.remove(i) }
+    if !live && i < off.len() { on.push(off[i].clone()); let _ = try off.remove(i) }
+    r.with_pieces(table, on, off)
+}
+
+/// The request with a body of another kind. Rows go from one form to the other, but not their files.
+pub fn Request.reshaped(r: Request, to: Shape) -> Request {
+    let old = r.shape()
+    if old == to { return r.clone() }
+    let out = r.clone()
+    let on: Vec<Row> = []
+    let off: Vec<Row> = []
+    if old is .Form || old is .Parts {
+        let from_: Table = if old is .Form { .Form } else { .Parts }
+        let (a, b) = r.rows(from_)
+        on = a
+        off = b
+        out = r.with_pieces(from_, [], [])
+        out.headers = with_type(out.headers, "")
+    }
+    if to is .Graph {
+        // A query that was written as JSON goes on as one.
+        return out.with_graph(if old is .Text { graph_in(r.body) ?? Graph {} } else { Graph {} })
+    }
+    if old is .Graph {
+        out.headers = with_type(with_mark(r.headers, false), "")
+        // As text it is the JSON that was sent.
+        if to is .Text { if (graph_in(r.body) ?? Graph {}).query.is_empty() { out.body = "" }; return out }
+    }
+    out.body = ""
+    if to is .Text { return out }
+    if to is .File { out.body = "< "; return out }
+    let table: Table = if to is .Form { .Form } else { .Parts }
+    out.headers = with_type(out.headers, if to is .Form { FORM_TYPE } else { PARTS_TYPE })
+    let a: Vec<str> = []
+    let b: Vec<str> = []
+    for row in on { a.push(piece_of(if row.file { Row { name: row.name.clone() } } else { row.clone() }, table)) }
+    for row in off { b.push(piece_of(if row.file { Row { name: row.name.clone() } } else { row.clone() }, table)) }
+    out.with_pieces(table, a, b)
+}
+
+/// Whether sending the request would read a file.
+pub fn Request.reads_files(r: Request) -> bool {
+    match r.shape() {
+        .File => return true
+        .Parts => { let (on, off) = r.rows(.Parts); for row in on { if row.file { return true } }; for row in off { if row.file { return true } } }
+        _ => {}
+    }
+    false
+}
+
+/// Takes out the files that a request from someone else names, so it can't send one of this computer,
+/// and its rules for replies. Says which files they were.
+priv fn disarm(mut r: Request) -> Vec<str> {
+    let was: Vec<str> = []
+    // A line break in the address would become a header or a body in the file.
+    r.url = r.url.replace("\r", "").replace("\n", "")
+    r = Request.from_file(r.to_file())
+    if r.shape() is .File && !r.upload_path().is_empty() { was.push(r.upload_path()); r.body = "< " }
+    if r.shape() is .Parts {
+        let (on, off) = r.rows(.Parts)
+        for (rows, live) in [(on, true), (off, false)] {
+            for i in 0..rows.len() {
+                if !rows[i].file || rows[i].value.is_empty() { continue }
+                was.push(rows[i].value.clone())
+                r = r.with_row(.Parts, live, i, .Some(Row { name: rows[i].name.clone(), file: true }))
+            }
+        }
+    }
+    r = without_rules(r)
+    was
+}
+
+/// Gets the body of `r` ready for curl, with its values filled in. A value can't turn into a file.
+priv fn pack(mut out: Request, r: Request, vars: Map<str, str>, form: bool) {
+    match r.shape() {
+        .Parts => {
+            for row in r.rows(.Parts).0 {
+                if row.name.is_empty() { continue }
+                out.parts.push(Row { name: fill(row.name, vars, false).replace("=", ""), value: fill(row.value, if row.file { for_paths(vars) } else { vars.clone() }, false), file: row.file })
+            }
+        }
+        .File => out.upload = .Some(fill(r.upload_path(), for_paths(vars), false))
+        // Its values go in before the query becomes JSON, so a quote in one of them breaks nothing.
+        .Graph => { let g = graph_in(r.body) ?? Graph {}; out.body = Graph { query: fill(g.query, vars, false), vars: fill(g.vars, vars, false), op: g.op.clone() }.text() }
+        _ => out.body = fill(r.body, vars, form)
+    }
+}
+
+/// Why a request that is ready can't be sent, if a file of it is missing or its GraphQL is wrong.
+pub fn Request.lost_file(r: Request) -> Option<str> needs { std.sys.Fs } {
+    if r.bad_graph() is .Some(why) { return .Some(why) }
+    let all: Vec<(str, str)> = []
+    for p in r.parts { if p.file { all.push((p.name.clone(), p.value.clone())) } }
+    if r.upload is .Some(path) { all.push(("The body", path.clone())) }
+    for (name, path) in all {
+        if path.is_empty() { return .Some("$name has no file yet. Choose one under Body.") }
+        let there: Option<bool> = try std.sys.Fs.exists(path)
+        if !(there ?? false) { return .Some("$name needs a file that isn't there: $path. Choose it again under Body.") }
+    }
+    .None
+}

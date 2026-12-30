@@ -1,0 +1,179 @@
+/// Environments, and the values that `{{names}}` in a request stand for.
+/// `Local.env` in the main folder is an environment. `variables.env` has values for every request in its own folder.
+/// Both have one `name=value` a line. A line that starts with `#` is off.
+namespace transfuse
+
+/// The folder's own values. No environment can have this name.
+pub const SHARED: str = "variables"
+/// Remembers which environment is in use, for the next start and for AI tools.
+priv const CHOICE: str = ".environment"
+
+/// The names of the environments.
+pub fn envs_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let files: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    for e in files ?? [] {
+        if e.kind == .Dir || !e.name.ends_with(".env") || e.name.starts_with(".") { continue }
+        let name = e.name[0..e.name.len() - 4].clone()
+        if !same_name(name, SHARED) { out.push(name) }
+    }
+    out.sort()
+    out
+}
+
+/// The environment in use, or nothing.
+pub fn chosen_env(folder: str) -> str needs { std.sys.Fs } {
+    let name = (read_text(std.path.join(folder, CHOICE)) ?? "").trim().clone()
+    if envs_in(folder).contains(name) { name } else { "" }
+}
+
+pub fn choose_env(folder: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    replace_file(std.path.join(folder, CHOICE), "$name\n")?
+}
+
+/// `want` as the name of an environment, with a number if another one has it.
+pub fn free_env(envs: Vec<str>, want: str, own: str) -> str {
+    let clean = file_name(want)
+    if clean.is_empty() { clean = "Environment" }
+    let n: u64 = 1
+    while true {
+        let name = if n == 1 { clean.clone() } else { "$clean $n" }
+        let taken = same_name(name, SHARED)
+        for e in envs { if e != own && same_name(e, name) { taken = true } }
+        if !taken { return name }
+        n += 1
+    }
+    clean
+}
+
+priv fn pairs_in(text: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        let eq = line.find("=") ?? 0
+        if eq == 0 || line.starts_with("#") { continue }
+        out.push(Pair { name: line[0..eq].trim().clone(), value: line[eq + 1..line.len()].trim().clone() })
+    }
+    out
+}
+
+priv fn pairs_text(pairs: Vec<Pair>) -> str {
+    let out = ""
+    for p in pairs {
+        if p.name.trim().is_empty() { continue }
+        let line = "${p.name.trim()}=${p.value}".replace("\r", "").replace("\n", " ")
+        out.push(if p.off { "# $line\n" } else { "$line\n" })
+    }
+    out
+}
+
+priv fn add_file(path: str, mut to: Map<str, str>) needs { std.sys.Fs } {
+    for p in pairs_in(read_text(path) ?? "") { if !p.value.is_empty() { to.insert(p.name.clone(), p.value.clone()) } }
+}
+
+/// The values for the request `name`. The closest one wins: folders inside a collection,
+/// then the environment, then the collection's folder, then the main folder.
+priv fn values_for(folder: str, name: str, env: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out = Map.new<str, str>()
+    add_file(std.path.join(folder, "$SHARED.env"), mut out)
+    let dirs = folders_of(name)
+    for i in 0..std.num.max(dirs.len(), 1) {
+        if i < dirs.len() { add_file(std.path.join(folder, "${dirs[i]}/$SHARED.env"), mut out) }
+        if i == 0 && !env.is_empty() { add_file(std.path.join(folder, "$env.env"), mut out) }
+    }
+    out
+}
+
+/// The request with its values filled in, and the first name in its address or headers that has none.
+pub fn filled(folder: str, name: str, env: str, r: Request) -> (Request, Option<str>) needs { std.sys.Fs } { filled_with(folder, name, env, Map.new<str, str>(), r) }
+
+/// The same, with the values from replies and from a data file. These win over the ones in files.
+pub fn filled_with(folder: str, name: str, env: str, more: Map<str, str>, r: Request) -> (Request, Option<str>) needs { std.sys.Fs } {
+    let vars = values_for(folder, name, env)
+    for key in more.keys() { if more.lookup(key) is .Some(value) { vars.insert(key.clone(), value) } }
+    let form = false
+    let out = Request { method: r.method.clone(), url: one_line(fill(r.url, vars, false)) }
+    let sent = r.url.clone()
+    for line in r.headers.lines() {
+        // A header that is off can name what it likes.
+        let live = !line.trim().starts_with("#")
+        let full = if live { one_line(fill_line(line, vars)) } else if check_on(line) is .Some(_) { one_line(fill(line, vars, false)) } else { line.clone() }
+        if live { sent.push("\n"); sent.push(line) }
+        if !out.headers.is_empty() { out.headers.push("\n") }
+        out.headers.push(full)
+        let colon = full.find(":") ?? 0
+        if live && same_name(full[0..colon].trim(), "content-type") && full.contains("x-www-form-urlencoded") { form = true }
+    }
+    pack(mut out, r, vars, form)
+    // What a server or a data file gave can have brackets that aren't names, so this looks before they are filled in.
+    for left in left_in(fill_own(sent, vars, false)) { if !vars.contains(left) { return (out, .Some(left.clone())) } }
+    (out, .None)
+}
+
+/// A line break in a value would start another header.
+priv fn one_line(text: str) -> str { text.replace("\r", " ").replace("\n", " ") }
+
+/// Whether a text uses a value that is likely to be a password or a token, also by way of another value.
+priv fn uses_secret(text: str, vars: Map<str, str>, deep: u64) -> bool {
+    for name in left_in(text) {
+        if is_secret(name) { return true }
+        if deep < 5 && vars.lookup(name) is .Some(value) && uses_secret(value, vars, deep + 1) { return true }
+    }
+    false
+}
+
+priv const FILL_MAX: u64 = 4_000_000
+
+/// Puts the values of `{{names}}` in. A value can have names of its own. In a form, values are escaped.
+priv fn fill(text: str, vars: Map<str, str>, form: bool) -> str { put_in(fill_own(text, vars, form), vars, form, true).0 }
+
+/// Puts in only the values that the user wrote, which can have names of their own.
+priv fn fill_own(text: str, vars: Map<str, str>, form: bool) -> str {
+    let s = text.clone()
+    for _ in 0..5u64 {
+        let (out, changed) = put_in(s, vars, form, false)
+        s = out
+        if !changed { break }
+    }
+    s
+}
+
+/// Goes through a text once, for the values that are filled in last or for the others.
+priv fn put_in(s: str, vars: Map<str, str>, form: bool, late: bool) -> (str, bool) {
+    let out = ""
+    let at: u64 = 0
+    let changed = false
+    while (try s.find_from("{{", at)) is .Ok(open) {
+        // A file can have values that multiply without end.
+        if out.len() > FILL_MAX { return (out, false) }
+        let close = s.find_from("}}", open) ?? s.len()
+        if close == s.len() { break }
+        out.push(s[at..open])
+        if vars.lookup(s[open + 2..close].trim().clone()) is .Some(value) && is_late(value) == late {
+            // The mark is one byte.
+            if late { value = value[1..value.len()].clone() }
+            out.push(if form { escaped(value) } else { value })
+            changed = true
+        } else {
+            out.push(s[open..close + 2])
+        }
+        at = close + 2
+    }
+    out.push(s[at..s.len()])
+    (out, changed)
+}
+
+/// The `{{names}}` that are still in a text, each once.
+priv fn left_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while (try text.find_from("{{", at)) is .Ok(open) {
+        let close = text.find_from("}}", open) ?? text.len()
+        if close == text.len() { break }
+        let name = text[open + 2..close].trim().clone()
+        // Two brackets can also be part of a JSON body.
+        if !name.is_empty() && !name.contains("\"") && !name.contains("\n") && !out.contains(name) { out.push(name) }
+        at = close + 2
+    }
+    out
+}

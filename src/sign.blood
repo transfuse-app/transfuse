@@ -1,0 +1,202 @@
+/// How a request signs in. Its `Authorization` header says it all, so the file has nothing else:
+///   Bearer abc
+///   Basic name:password, and the same with Digest and NTLM
+///   AWS key=AK secret=SK region=us-east-1 service=s3
+///   OAuth2 grant=client_credentials token_url=https://a.test/token client_id=me client_secret=x
+namespace transfuse
+
+@derive(Copy, Eq)
+pub enum Kind { None, Bearer, Basic, Digest, Ntlm, Aws, OAuth, Other }
+
+/// The names of the first seven kinds, in order.
+pub const KINDS: [str; 7] = ["No sign-in", "Bearer token", "Basic", "Digest", "NTLM", "AWS signature", "OAuth 2.0"]
+
+pub const GRANTS: [str; 3] = ["Client credentials", "Sign in with the browser", "Name and password"]
+priv const GRANT_NAMES: [str; 3] = ["client_credentials", "authorization_code", "password"]
+
+pub fn kind_at(i: u64) -> Kind {
+    match i {
+        0 => .None
+        1 => .Bearer
+        2 => .Basic
+        3 => .Digest
+        4 => .Ntlm
+        5 => .Aws
+        _ => .OAuth
+    }
+}
+
+/// What can be filled in for a sign-in: the setting, and what to call it.
+pub fn sign_fields(kind: Kind, pairs: Vec<Pair>) -> Vec<(str, str)> {
+    match kind {
+        .Bearer => [("token", "Token")]
+        .Basic | .Digest | .Ntlm => [("username", "Name"), ("password", "Password")]
+        .Aws => [("key", "Access key"), ("secret", "Secret key"), ("region", "Region"), ("service", "Service"), ("token", "Session token")]
+        .OAuth => {
+            let out: Vec<(str, str)> = [("token_url", "Token address"), ("client_id", "Client ID"), ("client_secret", "Client secret"), ("scope", "Scope")]
+            match grant_of(pairs) {
+                1 => { out.push(("auth_url", "Sign-in address")); out.push(("callback", "Callback")) }
+                2 => { out.push(("username", "Name")); out.push(("password", "Password")) }
+                _ => {}
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+/// The place in `GRANTS` of the way to get a token.
+pub fn grant_of(pairs: Vec<Pair>) -> u64 {
+    let name = value_in(pairs, "grant")
+    for i in 0..GRANT_NAMES.len() { if GRANT_NAMES[i] == name { return i } }
+    0
+}
+
+pub fn grant_name(i: u64) -> str { GRANT_NAMES[std.num.min(i, 2)].clone() }
+
+/// The sign-in of a header line, or nothing if the line is another header or is off.
+priv fn sign_line(line: str) -> Option<(Kind, Vec<Pair>)> {
+    let colon = line.find(":") ?? 0
+    if colon == 0 || !same_name(line[0..colon].trim(), "authorization") { return .None }
+    let at = colon + 1
+    while at < line.len() && line.byte(at) == 32 { at += 1 }
+    let value = line[at..line.len()].clone()
+    let space = value.find(" ") ?? value.len()
+    // What is typed can end in a space, so this doesn't trim.
+    let rest = value[std.num.min(space + 1, value.len())..value.len()].clone()
+    match low(value[0..space]) {
+        "bearer" => return .Some((.Bearer, [Pair { name: "token", value: rest }]))
+        "basic" => {
+            if !rest.contains(":") {
+                let plain: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(rest.trim()), .Standard)
+                let text = std.text.from_utf8_lossy(plain ?? [])
+                if text.contains(":") { rest = text }
+            }
+            return .Some((.Basic, name_and_password(rest)))
+        }
+        // A real Digest header has its answer in it already, and a real NTLM one has no colon.
+        "digest" if rest.contains(":") && !rest.contains("response=") => return .Some((.Digest, name_and_password(rest)))
+        "ntlm" if rest.contains(":") => return .Some((.Ntlm, name_and_password(rest)))
+        "aws" if rest.contains("secret=") => return .Some((.Aws, settings_in(rest)))
+        "oauth2" if rest.contains("token_url=") => return .Some((.OAuth, settings_in(rest)))
+        _ => {}
+    }
+    .Some((.Other, []))
+}
+
+priv fn name_and_password(text: str) -> Vec<Pair> {
+    let colon = text.find(":") ?? text.len()
+    [Pair { name: "username", value: text[0..colon].clone() }, Pair { name: "password", value: text[std.num.min(colon + 1, text.len())..text.len()].clone() }]
+}
+
+/// The sign-in that a request's headers have.
+pub fn sign_in_of(headers: str) -> (Kind, Vec<Pair>) {
+    for line in headers.lines() { if sign_line(line) is .Some(found) { return found } }
+    (.None, [])
+}
+
+/// The headers with another sign-in in place of the one they have.
+pub fn with_sign_in(headers: str, kind: Kind, pairs: Vec<Pair>) -> str {
+    let new = "Authorization: ${sign_text(kind, pairs)}".replace("\r", "").replace("\n", " ")
+    let out: Vec<str> = []
+    let done = kind is .None
+    for line in headers.lines() {
+        if sign_line(line) is .None { out.push(line.clone()); continue }
+        if !done { out.push(new.clone()) }
+        done = true
+    }
+    if done { return std.text.join(out, "\n") }
+    if out.is_empty() { new } else { "$new\n${std.text.join(out, "\n")}" }
+}
+
+priv fn sign_text(kind: Kind, pairs: Vec<Pair>) -> str {
+    let both = "${value_in(pairs, "username")}:${value_in(pairs, "password")}"
+    match kind {
+        .Bearer => "Bearer ${value_in(pairs, "token")}"
+        .Basic => "Basic $both"
+        .Digest => "Digest $both"
+        .Ntlm => "NTLM $both"
+        .Aws => "AWS ${settings_text(pairs, "secret")}"
+        .OAuth => "OAuth2 ${settings_text(pairs, "token_url")}"
+        _ => ""
+    }
+}
+
+/// `a=b c="d e"` as settings.
+priv fn settings_in(text: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let at: u64 = 0
+    while (try text.find_from("=", at)) is .Ok(eq) {
+        let name = text[at..eq].trim().clone()
+        let value = ""
+        at = eq + 1
+        if at < text.len() && text.byte(at) == 34 {
+            at += 1
+            let from_ = at
+            while at < text.len() && text.byte(at) != 34 {
+                if text.byte(at) == 92 && at + 1 < text.len() { value.push(text[from_..at]); from_ = at + 1; at += 1 }
+                at += 1
+                while !text.is_char_boundary(at) { at += 1 }
+            }
+            value.push(text[from_..at])
+            at = std.num.min(at + 1, text.len())
+        } else {
+            let end = text.find_from(" ", at) ?? text.len()
+            value = text[at..end].clone()
+            at = end
+        }
+        if !name.is_empty() { out.push(Pair { name, value }) }
+    }
+    out
+}
+
+/// The settings that have a value, and `always`, which shows what kind of sign-in it is.
+priv fn settings_text(pairs: Vec<Pair>, always: str) -> str {
+    let out = ""
+    for p in pairs {
+        if p.value.is_empty() && p.name != always { continue }
+        let plain = !p.value.is_empty() && !p.value.contains(" ") && !p.value.contains("\"") && !p.value.contains("\\")
+        if !out.is_empty() { out.push(" ") }
+        out.push("${p.name}=${if plain { p.value.clone() } else { "\"${p.value.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }}")
+    }
+    if value_in(pairs, always).is_empty() && !out.contains("$always=") { out = "$always=\"\" $out" }
+    out.trim().clone()
+}
+
+/// A setting with a new value. A new setting goes last.
+pub fn with_value(pairs: Vec<Pair>, name: str, value: str) -> Vec<Pair> {
+    let out = pairs.clone()
+    for i in 0..out.len() { if out[i].name == name { out[i].value = value.clone(); return out } }
+    out.push(Pair { name: name.clone(), value: value.clone() })
+    out
+}
+
+/// A header line with its values filled in. The ones in settings can have spaces and quotes.
+priv fn fill_line(line: str, vars: Map<str, str>) -> str {
+    if sign_line(line) is .Some((kind, pairs)) && (kind == .OAuth || kind == .Aws) {
+        for i in 0..pairs.len() { pairs[i].value = fill(pairs[i].value, vars, false) }
+        return "Authorization: ${sign_text(kind, pairs)}"
+    }
+    fill(line, vars, false)
+}
+
+/// The part of curl's settings that signs a request in, for the kinds that curl does by itself.
+priv fn sign_config(r: Request) -> str {
+    let (kind, pairs) = sign_in_of(r.headers)
+    let out = ""
+    match kind {
+        .Digest => out.push("digest\n")
+        // The curl of newer Windows has no NTLM. Negotiate is there, and uses NTLM when the server does.
+        .Ntlm => out.push(if std.os.target() == .Windows { "negotiate\n" } else { "ntlm\n" })
+        .Aws => {
+            setting(mut out, "aws-sigv4", "aws:amz:${value_in(pairs, "region")}:${value_in(pairs, "service")}")
+            setting(mut out, "user", "${value_in(pairs, "key")}:${value_in(pairs, "secret")}")
+            let token = value_in(pairs, "token")
+            if !token.is_empty() { setting(mut out, "header", "X-Amz-Security-Token: $token") }
+            return out
+        }
+        _ => return out
+    }
+    setting(mut out, "user", "${value_in(pairs, "username")}:${value_in(pairs, "password").trim()}")
+    out
+}

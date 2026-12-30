@@ -1,0 +1,38 @@
+namespace transfuse
+
+test "curl's settings can't be broken out of" {
+    let r = Request { method: "PUT", url: "a.test", headers: "X: a\"b\\\n@/etc/hosts: x", body: "@x\"\nurl = \"b.test\"\t\r\\" }
+    let text = r.curl_config()
+    assert text.contains("\nheader = \"X: a\\\"b\\\\\"\n")
+    assert !text.contains("/etc/hosts")
+    assert text.contains("\ndata-raw = \"@x\\\"\\nurl = \\\"b.test\\\"\\t\\r\\\\\"\n")
+    assert text.contains("\nrequest = \"PUT\"\n") && !text.contains("\nlocation")
+}
+
+test "what curl says becomes a reply" {
+    let notes = "HTTP/1.1 302 Found\r\nLocation: /b\r\n\r\nHTTP/2 200 \r\nA: b\r\n\r\n\n200 0.012345 60"
+    let r = Reply.of(true, notes, [104u8, 105])
+    assert r.status == 200 && r.micros == 12345 && r.header("a") == "b" && r.header("location") == ""
+    assert r.body.len() == 2
+    let bad = Reply.of(false, "curl: (60) SSL certificate problem: (x) expired\nMore details here\n\n000 0.1 0", [])
+    assert bad.status == 0 && bad.error == "SSL certificate problem: (x) expired"
+    assert !Reply.of(false, "", []).error.is_empty()
+    assert Reply.of(false, "curl: option --ntlm: the installed libcurl version does not support this\n", []).error.contains("kind of sign-in")
+}
+
+test "headers in front of a body are moved" {
+    let body = std.bytes.of_str("HTTP/2 200 \r\nA: b\r\n\r\nHTTP/ is my body")
+    let notes = take_headers("\n200 0.5 21", mut body)
+    let r = Reply.of(true, notes, move body)
+    assert r.status == 200 && r.header("a") == "b" && std.text.from_utf8_lossy(r.body) == "HTTP/ is my body"
+}
+
+/// Needs curl, but no network.
+test "a request that can't connect says why" {
+    provide { std.sys.SystemProcess } {
+        let w = Wire.start(Request { url: "http://127.0.0.1:1" })?
+        while !w.pump() {}
+        let r = Wire.finish(move w)
+        assert r.status == 0 && r.error.contains("Failed to connect")
+    }
+}

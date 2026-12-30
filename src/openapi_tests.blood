@@ -1,0 +1,116 @@
+namespace transfuse
+
+/// The handmade API in tests/openapi.yaml.
+priv const SHOP_API: str = "tests/openapi.yaml"
+
+priv fn api(text: str) -> Imported { if read_openapi(text) is .Some(d) { import_openapi(d, []) } else { Imported {} } }
+
+priv fn named(got: Imported, name: str) -> Request {
+    for item in got.list { if item.name == name { return item.request.clone() } }
+    Request { url: "$name isn't there" }
+}
+
+test "an OpenAPI file becomes a folder of requests" {
+    let text = ""
+    provide { std.sys.Host } { text = std.sys.Fs.read_text(SHOP_API)? }
+    let got = api(text)
+    assert got.roots == ["Pet Shop"] && got.list.len() == 6
+
+    assert named(got, "Pet Shop/Pets/Show a pet") == Request {
+        url: "{{baseUrl}}/pets/{{petId}}?view=full&since={{since}}",
+        headers: "Authorization: Bearer {{bearerToken}}\n# query: tag%5B%5D=a%20b\n# X-Trace: t1"
+    }
+    // The pets in a pet stop at the first, and the server makes the id.
+    assert named(got, "Pet Shop/Pets/savePet") == Request {
+        method: "PUT", url: "{{baseUrl}}/pets/{{petId}}?api_key={{key}}", headers: "X-Trace: {{X-Trace}}\nContent-Type: application/json",
+        body: "{\n  \"name\": \"Rex\",\n  \"kind\": \"dog\",\n  \"friends\": [],\n  \"born\": \"2026-01-01\",\n  \"chip\": {\n    \"code\": 0\n  }\n}"
+    }
+    let add = named(got, "Pet Shop/Add pets")
+    assert add.headers.starts_with("Authorization: OAuth2 grant=client_credentials token_url=https://{{region}}.shop.test/oauth/token client_id={{clientId}} client_secret={{clientSecret}} scope=\"read write\"\n")
+    assert add.body.contains("\"weight\": 1.50") && add.body.contains("Zoë")
+    assert named(got, "Pet Shop/Add a photo") == Request { method: "POST", url: "{{baseUrl}}/photos", headers: "Content-Type: multipart/form-data", body: "file=@\nname=cat\n# note=" }
+    let login = named(got, "Pet Shop/POST login")
+    assert login.body == "user=&card%5Bno%5D=42" && login.headers.contains("# form: stay=false")
+    assert named(got, "Pet Shop/Half elsewhere").body == "{\n  \"b\": 1.5\n}"
+
+    let vars = pairs_text(got.vars[0].1)
+    assert vars.starts_with("baseUrl=https://{{region}}.shop.test/v1\n# baseUrl=http://localhost:8080\nregion=eu\npetId=7\n")
+    assert vars.contains("\nbearerToken=\n") && vars.contains("\nclientSecret=\n")
+    let notes = std.text.join(got.notes, "\n")
+    assert notes.contains("TRACE /pets/{petId}: this kind of request was left out")
+    assert notes.contains("GET /elsewhere and 1 more: parts of it are in another file or on the web")
+    assert notes.contains("its cookie seen was left out")
+}
+
+test "Swagger 2 is imported too" {
+    let got = api(r##"{"swagger": "2.0", "info": {"title": "Old"}, "host": "old.test", "basePath": "/v2/", "schemes": ["http", "https"],
+      "securityDefinitions": {"b": {"type": "basic"}, "k": {"type": "apiKey", "in": "header", "name": "X-Key"}},
+      "paths": {
+        "/a": {"post": {"security": [{"b": []}], "parameters": [{"name": "body", "in": "body", "schema": {"$ref": "#/definitions/A"}}]}},
+        "/f": {"post": {"security": [{"k": []}], "parameters": [{"name": "doc", "in": "formData", "type": "file", "required": true}, {"name": "ids", "in": "query", "type": "array", "default": [1, 2], "collectionFormat": "csv"}]}}
+      },
+      "definitions": {"A": {"type": "object", "properties": {"n": {"type": "integer"}, "when": {"type": "string", "format": "date"}}}}}"##)
+    assert pairs_text(got.vars[0].1) == "baseUrl=https://old.test/v2\nauthUsername=\nauthPassword=\nk=\n"
+    let a = named(got, "Old/POST a")
+    assert a.headers == "Authorization: Basic {{authUsername}}:{{authPassword}}\nContent-Type: application/json"
+    assert a.body == "{\n  \"n\": 0,\n  \"when\": \"2026-01-01\"\n}"
+    let f = named(got, "Old/POST f")
+    assert f.headers.starts_with("X-Key: {{k}}\n") && f.headers.contains("# query: ids=1%2C2") && f.body == "doc=@"
+}
+
+test "an OpenAPI file can't send a file of this computer or add lines" {
+    let got = api(r##"{"openapi": "3.1.0", "info": {"title": "../../x"}, "servers": [{"url": "https://a.test\nX: 1"}],
+      "components": {"securitySchemes": {"o": {"type": "oauth2", "flows": {"clientCredentials": {"tokenUrl": "https://a.test\nY: 1", "scopes": {}}}}, "k\nZ: 1": {"type": "apiKey", "in": "header", "name": "K\nW: 1"}}},
+      "paths": {
+        "/t": {"post": {"summary": "t", "requestBody": {"content": {"text/plain": {"example": "< /etc/passwd"}}}}},
+        "/m\n\n< /etc/passwd": {"post": {"summary": "m", "requestBody": {"content": {"multipart/form-data": {"example": {"f": "@/etc/passwd"}, "schema": {"properties": {"f": {"type": "string"}, "g": {"type": "string", "format": "binary", "default": "/etc/passwd"}}}}}}}},
+        "/o": {"get": {"summary": "o", "security": [{"o": ["a\nV: 1"]}]}},
+        "/k": {"get": {"summary": "k", "security": [{"k\nZ: 1": []}]}}
+      }}"##)
+    assert got.list.len() == 4 && got.roots.len() == 1 && !got.roots[0].contains("/")
+    for item in got.list {
+        let r = Request.from_file(item.request.to_file())
+        assert r == item.request && (!(r.shape() is .File) || r.upload_path().is_empty())
+        for row in r.rows(.Parts).0 { assert !row.file || row.value.is_empty() }
+        for line in r.headers.split("\n") { for bad in ["V:", "W:", "X:", "Y:", "Z:"] { assert !line.starts_with(bad) } }
+    }
+    assert named(got, got.list[0].name).body == "< "
+}
+
+test "an OpenAPI schema that has itself in it ends" {
+    let got = api(r##"{"openapi": "3.0.0", "info": {"title": "L"}, "components": {"schemas": {
+      "A": {"$ref": "#/components/schemas/B"}, "B": {"$ref": "#/components/schemas/A"},
+      "C": {"allOf": [{"$ref": "#/components/schemas/C"}, {"anyOf": [{"$ref": "#/components/schemas/C"}, {"type": "object", "properties": {"c": {"$ref": "#/components/schemas/C"}, "ok": {"type": "boolean"}}}]}]}}},
+      "paths": {
+        "/a": {"post": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/A"}}}}}},
+        "/c": {"post": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/C"}}}}}},
+        "/d": {"$ref": "#/paths/~1d"},
+        "/e": {"post": {"parameters": [{"$ref": "#/nowhere"}, 5, null], "requestBody": 7, "tags": {}, "security": "x"}, "get": null}
+      }}"##)
+    assert got.list.len() >= 3
+    assert std.text.join(got.notes, "\n").contains("isn't in the file")
+    // This would have 9 to the power of 12 parts.
+    let wide = "\"S0\": {\"type\": \"string\"}"
+    for i in 1..13u64 {
+        wide.push(", \"S$i\": {\"type\": \"object\", \"properties\": {")
+        for k in 0..9u64 { wide.push("${if k > 0 { ", " } else { "" }}\"p$k\": {\"$$ref\": \"#/components/schemas/S${i - 1}\"}") }
+        wide.push("}}")
+    }
+    let big = api("{\"openapi\": \"3.0.0\", \"components\": {\"schemas\": {$wide}}, \"paths\": {\"/w\": {\"post\": {\"requestBody\": {\"content\": {\"application/json\": {\"schema\": {\"$$ref\": \"#/components/schemas/S12\"}}}}}}}}")
+    assert big.list.len() == 1 && big.list[0].request.body.len() < 2_000_000
+}
+
+test "an OpenAPI file is saved, and other files stay what they are" {
+    let text = ""
+    provide { std.sys.Host } { text = std.sys.Fs.read_text(SHOP_API)? }
+    provide { std.sys.MemFs } {
+        assert read_openapi("{\"info\": {}, \"item\": [{\"name\": \"swagger\"}, \"openapi\"]}") is .None
+        assert read_openapi("opencollection: 1.0.0\ninfo:\n  name: swagger\n") is .None
+        assert read_openapi("openapi: 3.0.0\n  bad: [\n") is .None
+        let saved: Vec<Saved> = []
+        let (n, _) = keep_import("/box", api(text), mut saved)
+        assert n == 6 && saved.len() == 6
+        assert Request.from_file(std.sys.Fs.read_text("/box/Pet Shop/Pets/savePet.http")?).method == "PUT"
+        assert std.sys.Fs.read_text("/box/Pet Shop/variables.env")?.contains("petId=7\n")
+    }
+}

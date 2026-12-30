@@ -1,0 +1,72 @@
+namespace transfuse
+
+test "a sign-in is read from the headers and written back" {
+    for (line, kind) in [
+        ("Bearer abc", Kind.Bearer), ("Basic {{u}}:p q ", Kind.Basic), ("Digest u:p:1", Kind.Digest), ("NTLM D\\u:", Kind.Ntlm)
+        ("AWS key=AK secret=\"\"", Kind.Aws), ("OAuth2 grant=password token_url=t.test scope=\"a \\\"é\\\" \\\\ b\"", Kind.OAuth)
+    ] {
+        let all = "A: b\nauthorization: $line\n# Authorization: no"
+        let (found, pairs) = sign_in_of(all)
+        assert found == kind
+        assert with_sign_in(all, kind, pairs) == "A: b\nAuthorization: $line\n# Authorization: no"
+    }
+    let (_, pairs) = sign_in_of("Authorization: OAuth2 token_url=\"\" scope=\"a \\\"é\\\" \\\\ b\" x=1")
+    assert pairs.len() == 3 && pairs[1].value == "a \"é\" \\ b" && pairs[2].value == "1"
+    // An encoded name and password can be edited.
+    assert value_in(sign_in_of("Authorization: Basic dTpw").1, "password") == "p"
+    // Headers that other tools made are left as they are.
+    for line in ["Digest username=\"a:b\", response=\"1\"", "NTLM TlRMTVNTUAAB", "AWS AKID:c2ln", "OAuth2 abc", "Token x"] {
+        assert sign_in_of("Authorization: $line").0 == .Other
+        assert Request { headers: "Authorization: $line" }.header_lines().starts_with("Authorization: $line\n")
+    }
+    assert with_sign_in("A: b\nAuthorization: x", .None, []) == "A: b" && with_sign_in("A: b", .Bearer, []) == "Authorization: Bearer \nA: b"
+    for i in 0..KINDS.len() { assert i == 0 || sign_in_of(with_sign_in("", kind_at(i), [])).0 == kind_at(i) }
+    // Cut or odd settings give an answer and never a crash.
+    let odd = "Authorization: OAuth2 token_url=\"a\\é\\\" b=\"= =c d= \"\\"
+    for n in 0..odd.len() + 1 { if odd.is_char_boundary(n) { let _ = sign_in_of(odd[0..n]) } }
+}
+
+test "curl gets the sign-ins it does by itself, and no header for them" {
+    let r = Request { url: "a.test", headers: "Authorization: AWS key=AK secret=S region=r service=s3 token=T" }
+    let c = r.curl_config()
+    assert c.contains("aws-sigv4 = \"aws:amz:r:s3\"\n") && c.contains("user = \"AK:S\"\n") && c.contains("X-Amz-Security-Token: T") && !c.contains("Authorization")
+    let c = Request { url: "a.test", headers: "Authorization: Digest u:p\"q" }.curl_config()
+    assert c.contains("digest\nuser = \"u:p\\\"q\"\n") && !c.contains("Authorization")
+}
+
+test "a token is kept for the sign-in it belongs to" {
+    provide { std.sys.MemFs } {
+        replace_file("/box/variables.env", "scope=a \"b\nid=me")?
+        let raw = Request { url: "a.test?x#y", headers: "A: b\nAuthorization: OAuth2 token_url=t.test client_id={{id}} scope={{scope}}" }
+        let (r, missing) = filled("/box", "x", "", raw)
+        assert missing is .None && value_in(sign_in_of(r.headers).1, "scope") == "a \"b"
+        let (_, want) = signed("/box", r, 100)
+        assert want is .Some(w) && w.refresh == ""
+        let key = token_key(sign_in_of(r.headers).1)
+        keep_token("/box", "other", .Some(Token { key: "", until: 999, access: "no", refresh: "" }))
+        keep_token("/box", key, .Some(Token { key: "", until: 200, access: "t1", refresh: "r1" }))
+        assert signed("/box", r, 100).0.headers == "Authorization: Bearer t1\nA: b"
+        // Where the token goes doesn't make it another sign-in, and who signs in does.
+        let query = Request { url: r.url.clone(), headers: "${r.headers} add_to=query" }
+        assert signed("/box", query, 100).0 == Request { url: "a.test?x&access_token=t1#y", headers: "A: b" }
+        assert signed("/box", Request { headers: "${r.headers} username=ann" }, 100).1 is .Some(_)
+        // One that ran out, or that the server refused, is renewed.
+        assert signed("/box", r, 190).1 is .Some(w) && w.refresh == "r1"
+        expire_token("/box", r)
+        assert signed("/box", r, 100).1 is .Some(w) && w.refresh == "r1"
+        sign_out("/box", r)
+        assert tokens_in("/box").len() == 1
+    }
+}
+
+priv fn answered(text: str) -> Result<Token, str> { token_from(Reply { status: 200, body: std.bytes.of_str(text) }, 1000) }
+
+test "what a sign-in service can answer" {
+    assert answered("{\"access_token\":\"a\",\"expires_in\":\"60\",\"refresh_token\":\"r\"}") is .Ok(t) && t.until == 1060 && t.refresh == "r"
+    assert answered("{\"access_token\":\"a\"}") is .Ok(t) && t.until == 4600
+    assert answered("{\"access_token\":\"a\\nX: 1\"}") is .Err(_)
+    assert answered("{\"error\":\"invalid_client\"}") is .Err(why) && why == "invalid_client"
+    assert answered("<html>") is .Err(why) && why.contains("status 200")
+    assert port_of("http://localhost:8425/callback") == .Some(8425) && port_of("http://127.0.0.1/x") == .Some(80)
+    for bad in ["https://localhost:1/x", "http://evil.test:80/", "http://localhost.evil.test:80/", "http://localhost:99999/", "http://localhost:/", ""] { assert port_of(bad) is .None }
+}

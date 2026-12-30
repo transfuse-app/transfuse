@@ -1,0 +1,217 @@
+/// Sending a request and getting its reply.
+namespace transfuse
+
+/// What came back. `status` is 0 when `error` says why there was no reply.
+@derive(Eq)
+pub struct Reply {
+    status: i64 = 0
+    micros: i64 = 0
+    error: str = ""
+    head: str = ""
+    body: Vec<u8> = []
+}
+
+const AGENT: str = "Transfuse/0.15"
+
+/// Macs and Windows come with curl. The full path keeps another program with that name out.
+fn curl_path() -> str {
+    match std.os.target() {
+        .Windows => "C:\\Windows\\System32\\curl.exe"
+        .MacOs => "/usr/bin/curl"
+        _ => "curl"
+    }
+}
+
+const WINDOWS: bool = std.os.target() == .Windows
+/// Its letters are wider.
+const LINUX: bool = std.os.target() == .Linux
+const MAC: bool = std.os.target() == .MacOs
+priv const MAX_REPLY: u64 = 268_435_456
+
+/// A request that is on its way. The Mac's own `curl` program sends it.
+pub linear struct Wire {
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+}
+
+/// Starts a request and goes on. What it says goes to curl through a pipe,
+/// because other programs can see the words a program is started with.
+pub fn Wire.start(r: Request) -> Wire needs { std.sys.Process } fails { std.sys.IoError } { Wire.start_with(r, "")? }
+
+/// The same with `more` of curl's settings, which don't come from the request.
+pub fn Wire.start_with(r: Request, more: str) -> Wire needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(curl_path())
+    // The first word has to be `-q`, or curl also reads the user's own settings.
+    for word in ["-q", "--config", "-"] { std.sys.arg(mut cmd, word) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    })?
+    let w = Wire { child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+    // If curl has already given up, its message says why.
+    let _: Option<()> = try w.child.write_all(std.bytes.of_str("${r.curl_config()}$more"))
+    w.child.close_stdin()
+    w
+}
+
+/// Takes in what has come so far, without waiting. Says whether that was the last of it.
+pub fn Wire.pump(mut w: Wire) -> bool {
+    let over = false
+    while true {
+        let n: Option<u64> = try w.child.read_stdout_within(mut w.out, 0)
+        let .Some(n) = n else { break }
+        if n == 0 { over = true; break }
+        if w.out.len() > MAX_REPLY { return true }
+    }
+    // The headers of a stream are needed long before its body ends.
+    while true {
+        let n: Option<u64> = try w.child.read_stderr_within(mut w.err, 0)
+        let .Some(n) = n else { return false }
+        if n == 0 { return over }
+    }
+    over
+}
+
+pub fn Wire.drop(move w: Wire) needs { std.sys.Process } {
+    let Wire { child, .. } = move w
+    std.sys.IoChild.abort(move child)
+}
+
+/// The reply, once `pump` has said that it is complete.
+pub fn Wire.finish(move w: Wire) -> Reply needs { std.sys.Process } {
+    let Wire { child, out, err } = move w
+    if out.len() > MAX_REPLY {
+        std.sys.IoChild.abort(move child)
+        return Reply { error: "The reply is larger than 256 MB" }
+    }
+    let ended: Option<std.sys.Exit> = try std.sys.IoChild.close_exit(move child)
+    let ok = ended is .Some(.Code { code: 0 })
+    let notes = std.text.from_utf8_lossy(err)
+    let body = std.bytes.Bytes.into_vec(move out)
+    if WINDOWS { notes = take_headers(notes, mut body) }
+    Reply.of(ok, notes, move body)
+}
+
+/// What curl is told to do, in the form of its settings file.
+pub fn Request.curl_config(r: Request) -> str {
+    let out = "silent\nshow-error\ncompressed\ngloboff\nno-buffer\nconnect-timeout = 30\nmax-redirs = 10\n"
+    out.push("proto = \"=http,https\"\nproto-redir = \"=http,https\"\n")
+    // Windows has no name for the second stream, so the headers go in front of the body there.
+    out.push(if WINDOWS { "dump-header = \"-\"\n" } else { "dump-header = \"/dev/stderr\"\n" })
+    out.push("write-out = \"%{stderr}\\n%{http_code} %{time_total} %{size_header}\"\n")
+    setting(mut out, "user-agent", AGENT)
+    setting(mut out, "url", r.address())
+    out.push(sign_config(r))
+    for line in r.header_lines().lines() { setting(mut out, "header", line) }
+    // `data-raw`, because `data` would read a file for a body that starts with `@`.
+    // Curl writes the headers of a HEAD reply as its body too.
+    if r.method == "HEAD" { out.push(if WINDOWS { "head\noutput = \"NUL\"\n" } else { "head\noutput = \"/dev/null\"\n" }) }
+    else if !r.parts.is_empty() {
+        for p in r.parts {
+            if p.file { setting(mut out, "form", "${p.name}=@\"${p.value.replace("\\", "\\\\").replace("\"", "\\\"")}\"") } else { setting(mut out, "form-string", "${p.name}=${p.value}") }
+        }
+    } else if r.upload is .Some(path) { setting(mut out, "data-binary", "@$path") }
+    else if r.method == "POST" || !r.body.is_empty() { setting(mut out, "data-raw", r.body) }
+    let plain = r.method == "HEAD" || r.method == "POST" || (r.method == "GET" && r.body.is_empty() && r.parts.is_empty() && r.upload is .None)
+    if !plain { setting(mut out, "request", r.method) }
+    // Curl would repeat another method after a 303, where it should become a GET. Show that reply instead.
+    if r.method == "GET" || r.method == "HEAD" || r.method == "POST" { out.push("location\n") }
+    out
+}
+
+priv fn setting(mut out: str, name: str, value: str) {
+    out.push("$name = \"")
+    let from_: u64 = 0
+    for i in 0..value.len() {
+        let as_ = match value.byte(i) {
+            34 => "\\\""
+            92 => "\\\\"
+            10 => "\\n"
+            13 => "\\r"
+            9 => "\\t"
+            11 => "\\v"
+            _ => continue
+        }
+        out.push(value[from_..i])
+        out.push(as_)
+        from_ = i + 1
+    }
+    out.push(value[from_..value.len()])
+    out.push("\"\n")
+}
+
+/// On Windows, moves the headers from in front of the body to where the other systems have them.
+fn take_headers(notes: str, mut body: Vec<u8>) -> str {
+    let end = notes.len()
+    while end > 0 && notes.byte(end - 1) != 32 { end -= 1 }
+    let size: Option<u64> = try std.num.parse_u64(notes[end..notes.len()])
+    let n = std.num.min(size ?? 0, body.len())
+    let head = std.text.from_utf8_lossy(body.view_of()[0..n])
+    body = body.slice(n, body.len())
+    "$head$notes"
+}
+
+/// Reads what curl wrote beside the body: the headers, a message if it failed, and a last line
+/// with the status, the seconds it took and the size of the headers.
+pub fn Reply.of(ok: bool, notes: str, move body: Vec<u8>) -> Reply {
+    let lines = notes.split("\n")
+    let last = lines[lines.len() - 1].split(" ")
+    let r = Reply {}
+    if last.len() == 3 {
+        let status: Option<i64> = try std.num.parse_i64(last[0])
+        r.status = status ?? 0
+        r.micros = ((try std.num.parse_f64(last[1])).unwrap_or(0.0) * 1_000_000.0).to_i64()
+    }
+    if !ok || r.status == 0 {
+        r.status = 0
+        r.error = "curl could not send the request"
+        for line in lines {
+            if line.starts_with("curl: (") { r.error = line[(line.find(") ") ?? 0) + 2..line.len()].clone(); break }
+            if line.starts_with("curl: option") { r.error = "This computer's curl can't do this, perhaps because of the kind of sign-in"; break }
+        }
+        return r
+    }
+    // Every redirect has its own headers. Keep the last set.
+    for i in 0..lines.len() - 1 {
+        if lines[i].starts_with("HTTP/") { r.head = "" }
+        r.head.push(lines[i])
+        r.head.push("\n")
+    }
+    r.body = move body
+    r
+}
+
+/// The value of the reply's header `name`, which is in lower case.
+pub fn Reply.header(r: Reply, name: str) -> str {
+    for line in r.head.lines() {
+        let colon = line.find(":") ?? 0
+        if colon > 0 && transfuse.same_name(line[0..colon], name) { return line[colon + 1..line.len()].trim() }
+    }
+    ""
+}
+
+/// The body as text to read, with JSON laid out, and the language to colour it as.
+/// `.None` if it isn't text.
+pub fn Reply.readable(r: Reply) -> Option<(str, str)> {
+    for i in 0..std.num.min(r.body.len(), 4096) { if r.body[i] == 0 { return .None } }
+    let text = std.text.from_utf8_lossy(r.body)
+    let kind = r.header("content-type")
+    let head = text.trim()
+    if kind.contains("json") || head.starts_with("{") || head.starts_with("[") {
+        if (try std.json.format_pretty(text)) is .Ok(pretty) { return .Some((pretty, "json")) }
+    }
+    .Some((text, if kind.contains("javascript") { "js" } else if kind.contains("json") { "json" } else { "" }))
+}
+
+/// `micros` for people, such as `132 ms` or `1.24 s`.
+pub fn time_text(micros: i64) -> str {
+    let n = std.num.max(micros, 0).to_u64()
+    if n < 1_000_000 { "${(n + 500) / 1000} ms" } else { "${two(n / 10_000)} s" }
+}
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1000 { "$bytes B" } else if bytes < 1_000_000 { "${two(bytes / 10)} KB" } else { "${two(bytes / 10_000)} MB" }
+}
+
+/// A number of hundredths, such as 124, as `1.24`.
+priv fn two(n: u64) -> str { "${n / 100}.${n / 10 % 10}${n % 10}" }

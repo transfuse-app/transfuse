@@ -1,0 +1,448 @@
+/// A text editor in a fixed-width font. It holds the headers, the body and the reply.
+/// Offsets are bytes. A row is a line, and a column is one character's width.
+namespace transfuse
+
+pub const LINE_H: f32 = 18.0
+pub const GUTTER: f32 = 46.0
+pub const PAD: f32 = 6.0
+priv const UNDO_BYTES: u64 = 4_194_304
+/// A line longer than this isn't coloured, so that one huge line can't slow the window.
+priv const COLOR_MAX: u64 = 20_000
+
+@derive(Copy, Eq)
+pub enum Typing { None, Typed, Erased }
+
+struct Past { text: str, caret: u64, anchor: u64 }
+
+pub struct Code {
+    text: str = ""
+    lang: str = ""
+    editable: bool = true
+    /// Where each line starts.
+    starts: Vec<u64> = [0]
+    /// The width of the widest line.
+    cols: u64 = 0
+    ascii: bool = true
+    caret: u64 = 0
+    anchor: u64 = 0
+    top: f32 = 0.0
+    left: f32 = 0.0
+    focused: bool = false
+    pressed: bool = false
+    /// Stays at the end while text is added.
+    /// How high a line was when the pane was last used.
+    lh: f32 = LINE_H
+    follow: bool = false
+    typing: Typing = .None
+    /// Goes up with every change to the text.
+    revision: u64 = 0
+    undo: Vec<Past> = []
+    redo: Vec<Past> = []
+}
+
+/// What a pane can be asked to do. Rows and columns come from the pointer and may be out of range.
+pub enum Act {
+    Press { row: f32, col: f32, clicks: u32, extend: bool }
+    Drag { row: f32, col: f32 }
+    Release
+    Wheel { dx: f32, dy: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Insert { text: str }
+    Paste { text: str }
+    Focus { on: bool }
+}
+
+/// The size of a pane and of one character in it, in points.
+@derive(Copy, Eq)
+pub struct Pane { w: f32 = 400.0, h: f32 = 300.0, cw: f32 = 7.5, lh: f32 = LINE_H }
+
+pub fn Code.of(text: str, lang: str, editable: bool) -> Code {
+    let c = Code { text: text.clone(), lang: lang.clone(), editable }
+    c.index()
+    c
+}
+
+/// How many columns a character takes.
+fn char_cols(c: u32) -> u64 {
+    if c == '\t' { return 4 }
+    if c < 0x300 { return 1 }
+    if c < 0x370 || c == 0x200d || (c >= 0xfe00 && c <= 0xfe0f) { return 0 }
+    if (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3)
+        || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60)
+        || (c >= 0x1f300 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd) { return 2 }
+    1
+}
+
+fn text_cols(s: view str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += char_cols(c) }
+    n
+}
+
+priv fn Code.index(mut c: Code) {
+    c.revision += 1
+    c.starts.clear()
+    c.starts.push(0)
+    c.ascii = true
+    for i in 0..c.text.len() {
+        let b = c.text.byte(i)
+        if b == 10 { c.starts.push(i + 1) }
+        if b >= 128 || b == 9 { c.ascii = false }
+    }
+    c.cols = 0
+    for row in 0..c.starts.len() {
+        let (a, b) = c.line(row)
+        c.cols = std.num.max(c.cols, if c.ascii { b - a } else { text_cols(c.text[a..b]) })
+    }
+}
+
+/// Adds a line at the end. Over `most` bytes, the older half goes.
+pub fn Code.add_line(mut c: Code, line: str, most: u64) {
+    if c.text.len() + line.len() > most {
+        let cut = std.text.floor_char_boundary(c.text, c.text.len() / 2)
+        cut = std.num.min((c.text.find_from("\n", cut) ?? c.text.len()) + 1, c.text.len())
+        c.top = std.num.max(c.top - c.row_of(cut).to_f32() * c.lh, 0.0)
+        c.caret = std.num.max(c.caret, cut) - cut
+        c.anchor = std.num.max(c.anchor, cut) - cut
+        c.text = c.text[cut..c.text.len()].clone()
+        c.index()
+    }
+    let from_ = c.text.len()
+    if from_ > 0 { c.text.push("\n"); c.starts.push(from_ + 1) }
+    let first = c.starts.len() - 1
+    let at = c.text.len()
+    c.text.push(line)
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 10 { c.starts.push(at + i + 1) }
+        if b >= 128 || b == 9 { c.ascii = false }
+    }
+    c.revision += 1
+    for row in first..c.starts.len() { let (a, b) = c.line(row); c.cols = std.num.max(c.cols, text_cols(c.text[a..b])) }
+}
+
+/// How far a pane is scrolled down.
+pub fn Code.top_in(c: Code, p: Pane) -> f32 { if c.follow { c.end_in(p) } else { c.top } }
+
+priv fn Code.end_in(c: Code, p: Pane) -> f32 { std.num.max(c.starts.len().to_f32() * p.lh + PAD * 2.0 - p.h, 0.0) }
+
+/// The start and end of a line, without its line break.
+pub fn Code.line(c: Code, row: u64) -> (u64, u64) {
+    let a = c.starts[row]
+    let b = if row + 1 < c.starts.len() { c.starts[row + 1] - 1 } else { c.text.len() }
+    (a, b)
+}
+
+pub fn Code.row_of(c: Code, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.starts.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if c.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Code.col_of(c: Code, at: u64) -> u64 {
+    let a = c.starts[c.row_of(at)]
+    if c.ascii { at - a } else { text_cols(c.text[a..at]) }
+}
+
+/// The offset nearest to a row and column.
+pub fn Code.at(c: Code, row: f32, col: f32) -> u64 {
+    let last = c.starts.len() - 1
+    if row < 0.0 { return 0 }
+    if row.to_u64() > last { return c.text.len() }
+    let (a, b) = c.line(row.to_u64())
+    let want = std.num.max(col + 0.5, 0.0).to_u64()
+    if c.ascii { return std.num.min(a + want, b) }
+    let at = a
+    let seen: u64 = 0
+    while at < b {
+        let next = c.text.next_grapheme(at)
+        let wide = text_cols(c.text[at..next])
+        if seen + wide > want { break }
+        seen += wide
+        at = next
+    }
+    at
+}
+
+pub fn Code.selection(c: Code) -> (u64, u64) {
+    (std.num.min(c.anchor, c.caret), std.num.max(c.anchor, c.caret))
+}
+
+pub fn Code.selected(c: Code) -> str {
+    let (a, b) = c.selection()
+    c.text[a..b].clone()
+}
+
+priv fn Code.now(c: Code) -> Past { Past { text: c.text.clone(), caret: c.caret, anchor: c.anchor } }
+
+priv fn remember(mut stack: Vec<Past>, move p: Past) {
+    stack.push(move p)
+    let total: u64 = 0
+    for old in stack { total += old.text.len() }
+    while total > UNDO_BYTES && stack.len() > 1 {
+        total -= stack[0].text.len()
+        let _ = try stack.remove(0)
+    }
+}
+
+priv fn Code.restore(mut c: Code, move p: Past) {
+    c.text = p.text.clone()
+    c.caret = p.caret
+    c.anchor = p.anchor
+    c.typing = .None
+    c.index()
+}
+
+/// Replaces `a..b`. Edits of the same `kind` in a row are undone together.
+fn Code.splice(mut c: Code, a: u64, b: u64, text: str, kind: Typing) {
+    if !c.editable || (a == b && text.is_empty()) { return }
+    if kind is .None || c.typing != kind { remember(mut c.undo, c.now()) }
+    c.typing = kind
+    c.redo.clear()
+    let out = ""
+    std.text.reserve(mut out, c.text.len() - (b - a) + text.len())
+    out.push(c.text[0..a])
+    out.push(text)
+    out.push(c.text[b..c.text.len()])
+    c.text = move out
+    c.caret = a + text.len()
+    c.anchor = c.caret
+    c.index()
+}
+
+/// Puts typed or pasted text in place of the selection.
+pub fn Code.insert(mut c: Code, text: str, kind: Typing) {
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    let (a, b) = c.selection()
+    c.splice(a, b, clean, if a == b { kind } else { .None })
+}
+
+pub fn Code.cut(mut c: Code) {
+    let (a, b) = c.selection()
+    c.splice(a, b, "", .None)
+}
+
+priv fn Code.newline(mut c: Code) {
+    let (a, b) = c.line(c.row_of(c.selection().0))
+    let end = a
+    while end < b && end < c.selection().0 && (c.text.byte(end) == 32 || c.text.byte(end) == 9) { end += 1 }
+    c.insert("\n${c.text[a..end]}", .None)
+}
+
+priv fn word_byte(b: u8) -> bool {
+    b == 95 || b >= 128 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn Code.word_left(c: Code, r#from: u64) -> u64 {
+    let at = r#from
+    while at > 0 && !word_byte(c.text.byte(at - 1)) { at -= 1 }
+    while at > 0 && word_byte(c.text.byte(at - 1)) { at -= 1 }
+    at
+}
+
+priv fn Code.word_right(c: Code, r#from: u64) -> u64 {
+    let at = r#from
+    while at < c.text.len() && !word_byte(c.text.byte(at)) { at += 1 }
+    while at < c.text.len() && word_byte(c.text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn Code.before(c: Code, at: u64) -> u64 { if at == 0 { 0 } else { c.text.prev_grapheme(at) } }
+priv fn Code.after(c: Code, at: u64) -> u64 { if at >= c.text.len() { at } else { c.text.next_grapheme(at) } }
+
+priv fn Code.go(mut c: Code, at: u64, extend: bool) {
+    c.caret = at
+    if !extend { c.anchor = at }
+    c.typing = .None
+}
+
+/// The whole rows that fit.
+priv fn Pane.rows(p: Pane) -> u64 { std.num.max((p.h - PAD * 2.0) / p.lh, 1.0).to_u64() }
+priv fn Pane.text_w(p: Pane) -> f32 { std.num.max(p.w - GUTTER - PAD, p.cw) }
+
+priv fn Code.clamp(mut c: Code, p: Pane) {
+    c.lh = p.lh
+    let tall = c.starts.len().to_f32() * p.lh + PAD * 2.0
+    let wide = (c.cols + 2).to_f32() * p.cw
+    c.top = std.num.clamp(c.top, 0.0, std.num.max(tall - p.h, 0.0))
+    c.left = std.num.clamp(c.left, 0.0, std.num.max(wide - p.text_w(), 0.0))
+}
+
+/// Scrolls until the caret is in view.
+priv fn Code.reveal(mut c: Code, p: Pane) {
+    let y = c.row_of(c.caret).to_f32() * p.lh
+    if y < c.top { c.top = y }
+    if y + p.lh + PAD * 2.0 > c.top + p.h { c.top = y + p.lh + PAD * 2.0 - p.h }
+    let x = c.col_of(c.caret).to_f32() * p.cw
+    if x < c.left { c.left = x }
+    if x + p.cw * 2.0 > c.left + p.text_w() { c.left = x + p.cw * 2.0 - p.text_w() }
+    c.clamp(p)
+}
+
+/// Does what was asked. Copying and pasting are up to the app.
+pub fn Code.act(mut c: Code, a: Act, p: Pane) {
+    c.top = c.top_in(p)
+    c.do_act(a, p)
+    // Scrolling back to the end of a log or a run follows it again.
+    c.follow = (c.lang == "log" || c.lang == "run" || c.lang == "events") && c.top >= c.end_in(p)
+}
+
+priv fn Code.do_act(mut c: Code, a: Act, p: Pane) {
+    match a {
+        .Wheel { dx, dy } => {
+            c.top += dy
+            c.left += dx
+            c.clamp(p)
+            return
+        }
+        .Release => {
+            c.pressed = false
+            return
+        }
+        .Focus { on } => {
+            c.focused = on
+            c.typing = .None
+            return
+        }
+        .Press { row, col, clicks, extend } => {
+            let at = c.at(row, col)
+            c.pressed = true
+            c.go(at, extend)
+            if clicks == 2 {
+                if at < c.text.len() && word_byte(c.text.byte(at)) { c.caret = c.word_right(at) }
+                if at > 0 && word_byte(c.text.byte(at - 1)) { c.anchor = c.word_left(at) }
+            } else if clicks >= 3 {
+                let (from_, to) = c.line(c.row_of(at))
+                c.anchor = from_
+                c.caret = to
+            }
+            return
+        }
+        .Drag { row, col } => c.go(c.at(row, col), true)
+        .Insert { text } => c.insert(text, .Typed)
+        .Paste { text } => c.insert(text, .None)
+        .Key { key, mods } => c.press(key, mods, p)
+    }
+    c.reveal(p)
+}
+
+priv fn Code.press(mut c: Code, key: ui.KeyIn, mods: ui.Mods, p: Pane) {
+    let (a, b) = c.selection()
+    let row = c.row_of(c.caret)
+    let col = c.col_of(c.caret).to_f32()
+    // Command jumps to the ends on a Mac. The same key is Control elsewhere, where it jumps by words.
+    let ends = mods.cmd && MAC
+    let words = mods.opt || (mods.cmd && !MAC)
+    let step = match key { .PageUp | .PageDown => p.rows(), _ => 1u64 }
+    match key {
+        .Left => {
+            let to = if ends { c.line(row).0 } else if words { c.word_left(c.caret) }
+                else if a != b && !mods.shift { a } else { c.before(c.caret) }
+            c.go(to, mods.shift)
+        }
+        .Right => {
+            let to = if ends { c.line(row).1 } else if words { c.word_right(c.caret) }
+                else if a != b && !mods.shift { b } else { c.after(c.caret) }
+            c.go(to, mods.shift)
+        }
+        .Up | .PageUp => c.go(if ends || row < step { 0 } else { c.at((row - step).to_f32(), col) }, mods.shift)
+        .Down | .PageDown => c.go(if ends { c.text.len() } else { c.at((row + step).to_f32(), col) }, mods.shift)
+        .Home => c.go(if mods.cmd { 0 } else { c.line(row).0 }, mods.shift)
+        .End => c.go(if mods.cmd { c.text.len() } else { c.line(row).1 }, mods.shift)
+        .Enter => c.newline()
+        .Space => c.insert(" ", .Typed)
+        .Tab => c.insert("  ", .Typed)
+        .Backspace => {
+            let to = if ends { c.line(row).0 } else if words { c.word_left(a) } else { c.before(a) }
+            if a != b { c.cut() } else { c.splice(to, a, "", .Erased) }
+        }
+        .Delete => {
+            let to = if words { c.word_right(a) } else { c.after(a) }
+            if a != b { c.cut() } else { c.splice(a, to, "", .Erased) }
+        }
+        .Char { ch } => {
+            if !mods.cmd { return }
+            if ch == 'a' {
+                c.anchor = 0
+                c.caret = c.text.len()
+            } else if (ch == 'z' || ch == 'Z' || (ch == 'y' && !MAC)) && c.editable {
+                let back = ch == 'z' && !mods.shift
+                let past = if back { try c.undo.pop() } else { try c.redo.pop() }
+                if past is .Ok(p) {
+                    if back { remember(mut c.redo, c.now()) } else { remember(mut c.undo, c.now()) }
+                    c.restore(p)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Splits a line into coloured parts, from the line's start.
+pub fn Code.color(c: Code, row: u64, mut out: Vec<syntax.Span>) {
+    out.clear()
+    let (a, b) = c.line(row)
+    if a == b { return }
+    let n = b - a
+    if n > COLOR_MAX || c.lang.is_empty() {
+        out.push(syntax.Span { start: 0, end: n, tone: .Plain })
+    } else if c.lang == "headers" || c.lang == "vars" {
+        let colon = std.num.min(c.text[a..b].find(if c.lang == "vars" { "=" } else { ":" }) ?? n, n)
+        out.push(syntax.Span { start: 0, end: colon, tone: .Property })
+        if colon < n { out.push(syntax.Span { start: colon, end: n, tone: .StringLit }) }
+    } else if c.lang == "run" {
+        // A row of a run, or a request that failed in it.
+        let line = c.text[a..b]
+        out.push(syntax.Span { start: 0, end: n, tone: if line.starts_with(" ") { .Plain } else if line.ends_with("failed") { .Deletion } else { .StringLit } })
+    } else if c.lang == "log" || c.lang == "events" {
+        // `14:03:59 > text` is a message that was sent, and `<` marks one that came. Other lines are notes.
+        let line = c.text[a..b]
+        let timed = n > 10 && line.byte(2) == 58 && line.byte(5) == 58 && line.byte(8) == 32
+        let mark = if timed { line.byte(9) } else { 0 }
+        if mark != 60 && mark != 62 { out.push(syntax.Span { start: 0, end: n, tone: if timed { .Comment } else { .Plain } }); return }
+        out.push(syntax.Span { start: 0, end: 9, tone: .Comment })
+        out.push(syntax.Span { start: 9, end: 11, tone: if mark == 62 { .Number } else { .StringLit } })
+        let spans: Vec<syntax.Span> = []
+        let rest = line[11..n]
+        if rest.starts_with("{") || rest.starts_with("[") {
+            let lexer = syntax.start("json")
+            syntax.lex_line(mut lexer, rest, mut spans)
+        } else { spans.push(syntax.Span { start: 0, end: n - 11, tone: .Plain }) }
+        for x in spans { out.push(syntax.Span { start: x.start + 11, end: x.end + 11, tone: x.tone }) }
+    } else {
+        let lexer = syntax.start(c.lang)
+        syntax.lex_line(mut lexer, c.text[a..b], mut out)
+    }
+}
+
+/// The part of `a..b` that shows in the columns `skip..skip + fit`: its text, the empty columns
+/// before it and its width. `col` is where the part starts, and moves to its end.
+pub fn Code.piece(c: Code, a: u64, b: u64, mut col: u64, skip: u64, fit: u64) -> (str, u64, u64) {
+    let start = col
+    if c.ascii {
+        col = start + b - a
+        let l = std.num.max(start, skip)
+        let r = std.num.min(col, skip + fit)
+        if l >= r { return ("", 0, 0) }
+        return (c.text[a + l - start..a + r - start].clone(), 0, r - l)
+    }
+    let out = ""
+    let lead: u64 = 0
+    let wide: u64 = 0
+    for ch in c.text[a..b].chars() {
+        let n = char_cols(ch)
+        if col >= skip && col + n <= skip + fit {
+            if ch == '\t' { out.push("    ") } else { out.push(std.text.from_scalar(ch)) }
+            wide += n
+        } else if col < skip && col + n > skip {
+            // Half of a wide character is out of view. Leave its other half empty.
+            lead = col + n - skip
+        }
+        col += n
+    }
+    (out, lead, wide)
+}

@@ -1,0 +1,292 @@
+/// Requests as `curl` commands: one to copy, and one that was pasted.
+namespace transfuse
+
+/// The command for a request that has its values filled in, for a shell such as Bash.
+pub fn Request.to_curl(r: Request) -> str {
+    let out: Vec<str> = []
+    let body = !r.body.is_empty() || !r.parts.is_empty() || r.upload is .Some(_)
+    let first = "curl"
+    if r.method == "HEAD" { first.push(" -I") } else if (r.method != "GET" || body) && !(r.method == "POST" && body) { first.push(" -X ${r.method}") }
+    let url = r.address()
+    // Curl would read these as a pattern.
+    if url.contains("[") || url.contains("{") { first.push(" -g") }
+    out.push("$first ${in_quotes(url)}")
+    let (kind, pairs) = sign_in_of(r.headers)
+    let both = in_quotes("${value_in(pairs, "username")}:${value_in(pairs, "password")}")
+    match kind {
+        .Digest => out.push("--digest -u $both")
+        .Ntlm => out.push("--ntlm -u $both")
+        .Aws => {
+            out.push("--aws-sigv4 ${in_quotes("aws:amz:${value_in(pairs, "region")}:${value_in(pairs, "service")}")}")
+            out.push("-u ${in_quotes("${value_in(pairs, "key")}:${value_in(pairs, "secret")}")}")
+            if !value_in(pairs, "token").is_empty() { out.push("-H ${in_quotes("X-Amz-Security-Token: ${value_in(pairs, "token")}")}") }
+        }
+        // It has no token yet.
+        .OAuth => out.push("-H 'Authorization: Bearer TOKEN'")
+        _ => {}
+    }
+    // The ones without a value only stop curl's own headers.
+    for line in r.header_lines().lines() { if !line.ends_with(":") { out.push("-H ${in_quotes(line)}") } }
+    if r.method != "HEAD" {
+        for p in r.parts {
+            out.push(if p.file { "-F ${in_quotes("${p.name}=@\"${p.value.replace("\\", "\\\\").replace("\"", "\\\"")}\"")}" } else { "--form-string ${in_quotes("${p.name}=${p.value}")}" })
+        }
+        if r.upload is .Some(path) { out.push("--data-binary ${in_quotes("@$path")}") } else if !r.body.is_empty() { out.push("--data-raw ${in_quotes(r.body)}") }
+    }
+    std.text.join(out, " \\\n  ")
+}
+
+priv fn in_quotes(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+pub fn is_curl(text: str) -> bool {
+    let t = text.trim()
+    t.starts_with("curl ") || t.starts_with("curl.exe ") || t.starts_with("$ curl ")
+}
+
+/// The words of a command, the way Bash reads them. Ends at a pipe or another command.
+priv fn shell_words(text: str) -> Vec<str> {
+    let text = text.clone()
+    // The Windows command line has a caret where Bash has a backslash. Browsers copy that form too.
+    if text.contains("^\"") {
+        let plain = ""
+        let from_: u64 = 0
+        let i: u64 = 0
+        while i < text.len() {
+            if text.byte(i) == 94 { plain.push(text[from_..i]); from_ = i + 1; i += 1 }
+            i += 1
+            while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+        }
+        plain.push(text[std.num.min(from_, text.len())..text.len()])
+        text = plain
+    }
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        let next: u8 = if i + 1 < n { text.byte(i + 1) } else { 0 }
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if open { out.push(std.text.from_utf8_lossy(word)); word = std.bytes.Bytes.new(); open = false }
+            i += 1
+        } else if b == 92 && (next == 10 || next == 13 || next == 32 || next == 0) {
+            // A line that goes on. In the address field its end has become a space.
+            i += if next == 13 && i + 2 < n && text.byte(i + 2) == 10 { 3 } else { 2 }
+        } else if !open && (b == 124 || b == 59 || b == 62 || b == 38) {
+            break
+        } else if b == 39 || b == 34 || (b == 36 && next == 39) {
+            open = true
+            let plain = b == 39
+            let ansi = b == 36
+            let end: u8 = if ansi { 39 } else { b }
+            i += if ansi { 2 } else { 1 }
+            while i < n && text.byte(i) != end {
+                let c = text.byte(i)
+                if c != 92 || plain || i + 1 >= n { word.push_byte(c); i += 1; continue }
+                let e = text.byte(i + 1)
+                i += 2
+                if ansi { i = ansi_escape(text, e, i, mut word); continue }
+                if e == 10 { continue }
+                if e != 34 && e != 92 && e != 36 && e != 96 { word.push_byte(92) }
+                word.push_byte(e)
+            }
+            i += 1
+        } else {
+            open = true
+            if b == 92 { word.push_byte(next); i += 2 } else { word.push_byte(b); i += 1 }
+        }
+    }
+    if open { out.push(std.text.from_utf8_lossy(word)) }
+    out
+}
+
+/// What `\n` and `\u00e9` in `$'...'` stand for. Gives the place after it.
+priv fn ansi_escape(text: str, e: u8, at: u64, mut word: std.bytes.Bytes) -> u64 {
+    let most: u64 = match e { 'x' => 2, 'u' => 4, 'U' => 8, _ => 0 }
+    if most == 0 {
+        word.push_byte(match e { 'n' => 10, 'r' => 13, 't' => 9, 'b' => 8, 'f' => 12, 'v' => 11, _ => e })
+        return at
+    }
+    let end = at
+    while end < text.len() && end < at + most && hex_of(text.byte(end)) is .Some(_) { end += 1 }
+    let code: u32 = 0
+    for k in at..end { code = code * 16 + (hex_of(text.byte(k)) ?? 0) }
+    if e == 'x' { word.push_byte((code % 256).to_u8()); return end }
+    // A character outside the first plane is in two halves.
+    if code >= 0xd800 && code < 0xdc00 && end + 6 <= text.len() && text.byte(end) == 92 && text.byte(end + 1) == 'u' {
+        let low: u32 = 0
+        for k in end + 2..end + 6 { low = low * 16 + (hex_of(text.byte(k)) ?? 0) }
+        if low >= 0xdc00 && low < 0xe000 { code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00); end += 6 }
+    }
+    if code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { code = 0xfffd }
+    let c = std.bytes.of_str(std.text.from_scalar(code))
+    for k in 0..c.len() { word.push_byte(c[k]) }
+    end
+}
+
+priv fn hex_of(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u32()) }
+    let l = lower(b)
+    if l >= 97 && l <= 102 { .Some((l - 87).to_u32()) } else { .None }
+}
+
+/// The long name of a one-letter option, with a `=` if a value comes after it.
+priv fn long_name(c: u8) -> str {
+    match c {
+        'X' => "request=", 'H' => "header=", 'd' => "data=", 'F' => "form=", 'u' => "user=", 'A' => "user-agent=", 'e' => "referer=", 'b' => "cookie=", 'T' => "upload-file="
+        'G' => "get", 'I' => "head", 'k' => "insecure", 'x' => "proxy=", 'E' => "cert=", 'r' => "range="
+        // These change nothing about the request.
+        'o' | 'w' | 'm' | 'c' | 'D' | 'C' | 'y' | 'Y' | 'z' | 'P' | 'Q' | 't' | 'K' | 'U' | 'h' => "output="
+        _ => "silent"
+    }
+}
+
+/// Whether a value comes after a long option.
+priv fn takes_value(name: str) -> bool {
+    match name {
+        "request" | "header" | "data" | "data-raw" | "data-ascii" | "data-binary" | "data-urlencode" | "json" | "form" | "form-string" | "user" | "user-agent" | "referer" | "cookie"
+        | "upload-file" | "url" | "url-query" | "oauth2-bearer" | "aws-sigv4" | "proxy" | "cert" | "key" | "range" | "output" | "write-out" | "max-time" | "connect-timeout" | "cookie-jar"
+        | "dump-header" | "cacert" | "capath" | "cert-type" | "key-type" | "pass" | "ciphers" | "tls-max" | "retry" | "retry-delay" | "retry-max-time" | "resolve" | "connect-to" | "interface"
+        | "max-redirs" | "limit-rate" | "proxy-user" | "proxy-header" | "noproxy" | "unix-socket" | "output-dir" | "stderr" | "trace" | "trace-ascii" | "config" | "proto" | "proto-default"
+        | "proto-redir" | "local-port" | "dns-servers" | "socks5" | "socks5-hostname" | "socks4" | "socks4a" | "keepalive-time" | "max-filesize" | "speed-limit" | "speed-time" | "rate" | "variable" => true
+        _ => false
+    }
+}
+
+/// The request of a pasted command, and what couldn't be taken over. Nothing if it has no address.
+pub fn from_curl(text: str) -> Option<(Request, Vec<str>)> {
+    if !is_curl(text) { return .None }
+    let words = shell_words(text)
+    let r = Request { method: "" }
+    let notes: Vec<str> = []
+    let data: Vec<str> = []
+    let parts: Vec<str> = []
+    let form = false
+    let json = false
+    let accept = false
+    let file = false
+    let query = false
+    let user: Option<str> = .None
+    let kind: Kind = .Basic
+    let aws = ""
+    let i: u64 = if words[0] == "$" { 2 } else { 1 }
+    let only_words = false
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        let names: Vec<(str, Option<str>)> = []
+        if only_words || !w.starts_with("-") || w == "-" { names.push(("url", .Some(w))) }
+        else if w == "--" { only_words = true }
+        else if w.starts_with("--") {
+            let name = w[2..w.len()].clone()
+            let value: Option<str> = .None
+            if takes_value(name) { value = if i < words.len() { .Some(words[i].clone()) } else { .Some("") }; i += 1 }
+            names.push((name, value))
+        } else {
+            // `-sXPOST` is `-s -X POST`.
+            let at: u64 = 1
+            while at < w.len() {
+                let name = long_name(w.byte(at))
+                at += 1
+                if !name.ends_with("=") { names.push((name, .None)); continue }
+                let value = w[std.text.floor_char_boundary(w, at)..w.len()].clone()
+                if value.is_empty() { value = if i < words.len() { words[i].clone() } else { "" }; i += 1 }
+                names.push((name[0..name.len() - 1].clone(), .Some(value)))
+                break
+            }
+        }
+        for (name, given) in names {
+            let v = (given ?? "").clone()
+            match name {
+                "url" => { if r.url.is_empty() { r.url = v } else { notes.push("a second address, $v") } }
+                "request" => {
+                    let m = v.clone()
+                    for known in METHODS { if same_name(known, v) { m = known.clone() } }
+                    if is_method(m) { r.method = m } else { notes.push("the method $v") }
+                }
+                "header" => {
+                    let colon = v.find(":") ?? 0
+                    // Even an explicit removal (Accept:) overrides the default from --json.
+                    if same_name(v[0..colon].trim(), "accept") || same_name(v.trim(), "accept;") { accept = true }
+                    if v.starts_with("@") { notes.push("the headers from a file") }
+                    // `Name;` is a header without a value, and `Name:` takes one of curl's own away.
+                    else if colon == 0 && v.ends_with(";") { add_header(mut r, v[0..v.len() - 1], "", false) }
+                    else if colon > 0 && !v[colon + 1..v.len()].trim().is_empty() { add_header(mut r, v[0..colon], v[colon + 1..v.len()].trim(), false) }
+                }
+                "data" | "data-ascii" | "data-binary" | "json" if v.starts_with("@") => { file = true; notes.push("the file ${v[1..v.len()]}. Choose it again under Body") }
+                "data" | "data-ascii" | "data-binary" | "data-raw" => data.push(v)
+                "json" => { data.push(v); json = true }
+                "data-urlencode" => {
+                    let eq = v.find("=") ?? v.len()
+                    let from_ = v.find("@") ?? v.len()
+                    if from_ < eq { notes.push("the file ${v[from_ + 1..v.len()]}") }
+                    else if eq == v.len() { data.push(escaped(v)) }
+                    else { data.push("${if eq == 0 { "" } else { "${v[0..eq]}=" }}${escaped(v[eq + 1..v.len()])}") }
+                }
+                "url-query" => r = r.with_row(.Query, true, r.rows(.Query).0.len(), .Some(row_of(v, .Query)))
+                "form" | "form-string" => {
+                    form = true
+                    let eq = v.find("=") ?? v.len()
+                    let value = v[std.num.min(eq + 1, v.len())..v.len()].clone()
+                    let part = Row { name: v[0..eq].clone(), value: value.clone() }
+                    if name == "form" && (value.starts_with("@") || value.starts_with("<")) {
+                        // The command can come from anywhere, so the user picks the file.
+                        part = Row { name: v[0..eq].clone(), file: true }
+                        notes.push("the file ${value[1..value.len()]}. Choose it again under Body")
+                    } else if name == "form" {
+                        if value.starts_with("\"") { let (inside, end) = unquoted(value); if end == value.len() || value[end..value.len()].starts_with(";") { part.value = inside } }
+                        else if (try value.find(";type=")) is .Ok(at) { part.value = value[0..at].clone() }
+                    }
+                    parts.push(piece_of(part, .Parts))
+                }
+                "user" => user = .Some(v)
+                "digest" => kind = .Digest
+                "ntlm" => kind = .Ntlm
+                "aws-sigv4" => { kind = .Aws; aws = v }
+                "oauth2-bearer" => add_header(mut r, "Authorization", "Bearer $v", false)
+                "user-agent" => add_header(mut r, "User-Agent", v, false)
+                "referer" => add_header(mut r, "Referer", v, false)
+                "range" => add_header(mut r, "Range", "bytes=$v", false)
+                "cookie" => { if v.contains("=") { add_header(mut r, "Cookie", v, false) } else { notes.push("the cookies from a file") } }
+                "get" => query = true
+                "head" => if r.method.is_empty() { r.method = "HEAD" }
+                "upload-file" => { file = true; if r.method.is_empty() { r.method = "PUT" }; notes.push("the file $v. Choose it again under Body") }
+                "insecure" => notes.push("--insecure. Certificates are always checked")
+                "proxy" | "cert" | "key" | "cacert" | "unix-socket" | "resolve" | "connect-to" | "config" | "negotiate" => notes.push("--$name")
+                _ => {}
+            }
+        }
+    }
+    if r.url.is_empty() { return .None }
+    // Curl uses http for an address without a scheme.
+    if !r.url.contains("://") && !r.url.starts_with("{{") { r.url = "http://${r.url}" }
+    let text = std.text.join(data, "&")
+    if query && !data.is_empty() {
+        let hash = r.url.find("#") ?? r.url.len()
+        r.url = "${r.url[0..hash]}${if r.url[0..hash].contains("?") { "&" } else { "?" }}$text${r.url[hash..r.url.len()]}"
+    } else if form {
+        r.headers = with_type(r.headers, PARTS_TYPE)
+        r.body = std.text.join(parts, "\n")
+    } else if file {
+        r.body = "< "
+    } else if !data.is_empty() {
+        r.body = text.clone()
+        // This app sends JSON as JSON by itself.
+        let plain = json || text.trim().starts_with("{") || text.trim().starts_with("[")
+        if type_in(r.headers).is_empty() { r.headers = with_type(r.headers, if plain { "application/json" } else { FORM_TYPE }) }
+    }
+    if json && !accept { add_header(mut r, "Accept", "application/json", false) }
+    if r.method.is_empty() { r.method = if !query && (form || file || !data.is_empty()) { "POST" } else { "GET" } }
+    if user is .Some(u) {
+        let pairs = name_and_password(u)
+        if kind == .Aws {
+            let scope = aws.split(":")
+            pairs = [Pair { name: "key", value: value_in(pairs, "username") }, Pair { name: "secret", value: value_in(pairs, "password") }
+                Pair { name: "region", value: if scope.len() > 2 { scope[2].clone() } else { "" } }, Pair { name: "service", value: if scope.len() > 3 { scope[3].clone() } else { "" } }]
+        }
+        r.headers = with_sign_in(r.headers, kind, pairs)
+    }
+    for was in disarm(mut r) { notes.push("the file $was. Choose it again under Body") }
+    .Some((r, notes))
+}

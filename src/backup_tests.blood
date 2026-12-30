@@ -1,0 +1,78 @@
+namespace transfuse
+
+/// tests/postman-backup.zip: two collections and two environments, laid out the way Postman does it.
+priv const ZIP: str = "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"
+
+fn backup_zip() -> Vec<u8> {
+    let read: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(ZIP), .Standard)
+    read ?? []
+}
+
+test "a Postman backup brings every collection" {
+    let .Some(b) = read_backup(backup_zip()) else { assert false; return }
+    assert b.collections.len() == 2 && b.envs.len() == 2 && b.envs[0].name == "Local" && b.broken.is_empty()
+    let got = import_backup(b, ["shop"])
+    assert got.list.len() == 2 && got.notes.is_empty() && got.roots.len() == 3
+    // There is a folder with that name, so the collection gets its own.
+    assert got.list[0].name == "Shop 2/Users/List"
+    assert got.list[0].request == Request { url: "{{host}}/users", headers: "Authorization: Bearer {{token}}" }
+    assert got.list[1].name == "Billing/Pay" && got.list[1].request.url == "{{host}}/pay"
+    assert got.vars.len() == 1 && got.vars[0].0 == "Shop 2" && pairs_text(got.vars[0].1) == "host=http://old.test\n"
+    assert pairs_text(got.envs[0].vars) == "host=http://localhost:8765\ntoken=abc\n"
+}
+
+test "an import is kept once, beside what is there" {
+    provide { std.sys.MemFs } {
+        let .Some(b) = read_backup(backup_zip()) else { assert false; return }
+        replace_file("/box/variables.env", "g=1")?
+        let got = import_backup(b, [])
+        got.globals = [Pair { name: "g", value: "2" }, Pair { name: "h", value: "3" }]
+        let saved: Vec<Saved> = []
+        let (count, notes) = keep_import("/box", got, mut saved)
+        assert count == 2 && notes.len() == 1 && notes[0].starts_with("{{g}} already had another value")
+        assert std.sys.Fs.read_text("/box/variables.env")? == "g=1\nh=3\n"
+        assert envs_in("/box") == ["Local", "Prod"]
+        // The collection's host is there, and the environment's wins.
+        let all = load("/box")?
+        assert all.len() == 2 && all[1].name == "Shop/Users/List"
+        let (r, missing) = filled("/box", all[1].name, "Local", all[1].request)
+        assert missing is .None && r.url == "http://localhost:8765/users" && r.headers == "Authorization: Bearer abc"
+        let (r, missing) = filled("/box", all[1].name, "", all[1].request)
+        assert missing == .Some("token") && r.url == "http://old.test/users"
+        // The same environments again don't get a second file, and one that changed does.
+        got.envs[1].vars.push(Pair { name: "x", value: "1" })
+        let _ = keep_import("/box", got, mut saved)
+        assert envs_in("/box") == ["Local", "Prod", "Prod 2"]
+    }
+}
+
+test "a damaged or cut backup is refused or named" {
+    let whole = backup_zip()
+    for n in 0..whole.len() { let _ = read_backup(whole[0..n].to_vec()) }
+    assert read_backup(whole[0..whole.len() - 30].to_vec()) is .None
+    // Any changed byte gives an answer, and never a crash.
+    for i in 0..whole.len() {
+        let bad = whole.clone()
+        bad[i] = 255u8 - bad[i]
+        let _ = read_backup(bad)
+    }
+    let bad = whole.clone()
+    // The first collection's data.
+    bad[500] = 255u8 - bad[500]
+    let .Some(b) = read_backup(bad) else { assert false; return }
+    assert b.broken.len() == 1 && b.collections.len() + b.envs.len() == 3
+}
+
+test "the older single file, with a collection too old to read" {
+    let dump = r#"{"version": 1, "globals": [{"key": "g", "value": "1", "enabled": true}, {"key": "h", "value": "2", "enabled": false}],
+      "environments": [{"name": "E", "values": []}],
+      "collections": [{"info": {"name": ""}, "item": [{"name": "x", "request": "a.test/{{g}}/{{h}}"}]}, {"id": "1", "name": "Old", "order": [], "requests": []}]}"#
+    let .Some(b) = read_backup(std.bytes.of_str(dump)) else { assert false; return }
+    let got = import_backup(b, [])
+    assert got.list.len() == 1 && got.list[0].name == "Collection/x" && pairs_text(got.globals) == "g=1\n# h=2\n"
+    assert got.notes[1] == "{{h}} has no value. Add it under Variables." && got.notes[0].starts_with("Old (saved by an old Postman")
+    assert read_backup(std.bytes.of_str("{\"a\": 1}")) is .None
+    // An environment by itself.
+    let .Some(b) = read_backup(std.bytes.of_str(r#"{"name": "E", "values": [{"key": "a", "value": "1", "enabled": true}], "_postman_variable_scope": "environment"}"#)) else { assert false; return }
+    assert b.envs.len() == 1 && b.envs[0].name == "E"
+}

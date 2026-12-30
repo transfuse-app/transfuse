@@ -1,0 +1,177 @@
+/// GraphQL as a kind of body. It is kept the way it is sent, as JSON with a `query` and its `variables`,
+/// and a line in the headers says that the body is one. So the file still works in other tools.
+namespace transfuse
+
+pub struct Graph { query: str = "", vars: str = "", op: str = "" }
+
+/// The line in the headers. Lines that start with `#` aren't sent.
+priv const GRAPH_MARK: str = "# @graphql"
+
+priv fn is_marked(headers: str) -> bool {
+    for line in headers.lines() { if line.trim() == GRAPH_MARK { return true } }
+    false
+}
+
+/// The headers with the mark or without it.
+priv fn with_mark(headers: str, on: bool) -> str {
+    let out: Vec<str> = if on { [GRAPH_MARK] } else { [] }
+    for line in headers.lines() { if line.trim() != GRAPH_MARK { out.push(line.clone()) } }
+    std.text.join(out, "\n")
+}
+
+priv fn past_space(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && std.json.is_ws(text.byte(i)) { i += 1 }
+    i
+}
+
+/// Where the JSON text that starts at `at` ends.
+priv fn past_text(text: str, at: u64) -> Option<u64> {
+    if at >= text.len() || text.byte(at) != 34 { return .None }
+    let i = at + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34 { return .Some(i + 1) }
+        i += if b == 92 { 2 } else { 1 }
+    }
+    .None
+}
+
+/// The query and its variables, or nothing if the body has something else in it.
+/// The variables can be half written, or have `{{names}}` in them, so they stay a text.
+pub fn graph_in(body: str) -> Option<Graph> {
+    let g = Graph {}
+    let end = body.trim_end().len()
+    let at = past_space(body, 0)
+    if at >= end { return .Some(g) }
+    if body.byte(at) != 123 || at + 1 >= end || body.byte(end - 1) != 125 { return .None }
+    let last = end - 1
+    at = past_space(body, at + 1)
+    while at < last {
+        let stop = past_text(body, at)?
+        let key: Option<str> = try std.json.decode<str>(body[at..stop])
+        at = past_space(body, stop)
+        if at >= last || body.byte(at) != 58 { return .None }
+        at = past_space(body, at + 1)
+        match key ?? "" {
+            "variables" => {
+                let stop = vars_end(body, at, last)
+                g.vars = body[std.num.min(at, stop)..stop].trim().clone()
+                if g.vars == "{}" || g.vars == "null" { g.vars = "" }
+                at = stop
+            }
+            "query" | "operationName" => {
+                let value = ""
+                if body[at..last].starts_with("null") { at += 4 } else {
+                    let stop = past_text(body, at)?
+                    let read: Option<str> = try std.json.decode<str>(body[at..stop])
+                    value = read?
+                    at = stop
+                }
+                if key == .Some("query") { g.query = value } else { g.op = value }
+            }
+            // Something this kind of body has no place for.
+            _ => return .None
+        }
+        at = past_space(body, at)
+        if at < last {
+            if body.byte(at) != 44 { return .None }
+            at = past_space(body, at + 1)
+        }
+    }
+    .Some(g)
+}
+
+/// The variables go on to the end, unless another part of the body comes after them.
+priv fn vars_end(body: str, start: u64, last: u64) -> u64 {
+    let deep: i64 = 0
+    let i = start
+    while i < last {
+        let b = body.byte(i)
+        if b == 34 { i = past_text(body, i) ?? last; continue }
+        if b == 123 || b == 91 { deep += 1 }
+        if b == 125 || b == 93 { deep -= 1 }
+        if b == 44 && deep == 0 {
+            let rest = body[past_space(body, i + 1)..body.len()]
+            if rest.starts_with("\"query\"") || rest.starts_with("\"operationName\"") { return i }
+        }
+        i += 1
+    }
+    last
+}
+
+/// The body to keep and to send. With more than one operation in the query, the server has to know which one to do.
+pub fn Graph.text(g: Graph) -> str {
+    let all = operations_in(g.query)
+    let op = ""
+    if all.len() > 1 {
+        for name in all { if op.is_empty() || name == g.op { op = name.clone() } }
+    }
+    let vars = g.vars.trim()
+    "{\"query\": ${json_text(g.query)}, ${if op.is_empty() { "" } else { "\"operationName\": ${json_text(op)}, " }}\"variables\": ${if vars.is_empty() { "{}" } else { vars }}}"
+}
+
+/// The names of the operations in a query. One without a name is empty.
+pub fn operations_in(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let deep: u64 = 0
+    // Whether what comes before the next bracket says what it is.
+    let named = false
+    let i: u64 = 0
+    while i < query.len() {
+        let b = query.byte(i)
+        if b == 35 { i = query.find_from("\n", i) ?? query.len(); continue }
+        if b == 34 {
+            if query[i..query.len()].starts_with("\"\"\"") { i = (query.find_from("\"\"\"", i + 3) ?? query.len()) + 3 } else { i = past_text(query, i) ?? query.len() }
+            continue
+        }
+        if deep == 0 && word_byte(b) {
+            let word = word_at(query, i)
+            i += word.len()
+            if named { continue }
+            named = word == "fragment"
+            if word == "query" || word == "mutation" || word == "subscription" {
+                named = true
+                let name = word_at(query, past_space(query, i))
+                i = past_space(query, i) + name.len()
+                out.push(name)
+            }
+            continue
+        }
+        if deep == 0 && b == 123 {
+            if !named { out.push("") }
+            named = false
+        }
+        if b == 123 || b == 40 || b == 91 { deep += 1 }
+        if (b == 125 || b == 41 || b == 93) && deep > 0 { deep -= 1 }
+        i += 1
+    }
+    out
+}
+
+priv fn word_at(text: str, start: u64) -> str {
+    let i = start
+    while i < text.len() && word_byte(text.byte(i)) { i += 1 }
+    text[std.num.min(start, i)..i].clone()
+}
+
+/// The request with this query and these variables.
+pub fn Request.with_graph(r: Request, g: Graph) -> Request {
+    let out = r.clone()
+    out.headers = with_mark(with_type(r.headers, "application/json"), true)
+    out.body = g.text()
+    out
+}
+
+/// Why a request that has its values can't be sent, if it is GraphQL and its variables aren't JSON.
+fn Request.bad_graph(r: Request) -> Option<str> {
+    if !is_marked(r.headers) || r.body.is_empty() || r.shape() is .Form { return .None }
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(r.body), 200)
+    if read is .Some(v) {
+        let vars = member(v, "variables")
+        if vars.is_object() || vars.is_null() { return .None }
+    }
+    let left = left_in((graph_in(r.body) ?? Graph {}).vars)
+    if !left.is_empty() { return .Some("{{${left[0]}}} has no value, and without it the GraphQL variables aren't JSON. Add it under Variables.") }
+    .Some("The GraphQL variables aren't a JSON object, such as {\"id\": 1}. Look at them under Body.")
+}

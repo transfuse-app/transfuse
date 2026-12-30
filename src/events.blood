@@ -1,0 +1,95 @@
+/// A reply that goes on: the server sends events for as long as it likes (server-sent events, or SSE).
+namespace transfuse
+
+/// How far a stream was read. `at` is where the next line starts in what curl gave.
+pub struct Events {
+    at: u64 = 0
+    name: str = "", data: str = ""
+    /// Whether the event that is being read has data. It can be empty.
+    some: bool = false
+    count: u64 = 0
+    last_ms: u64 = 0
+}
+
+pub fn Reply.is_stream(r: Reply) -> bool { low(r.header("content-type")).starts_with("text/event-stream") }
+
+/// Reads the lines that are complete, and adds an event such as `done {"a": 1}` or only its data for each one that ended.
+/// At the end of the stream, the last event counts too.
+pub fn Events.read(mut e: Events, bytes: std.bytes.Bytes, over: bool, mut out: Vec<str>) {
+    let (lines, at) = lines_in(bytes, e.at, over)
+    e.at = at
+    for line in lines { e.line(line, mut out) }
+    if over { e.line("", mut out) }
+}
+
+/// The lines from `start` that are complete, and where the next one starts.
+priv fn lines_in(bytes: std.bytes.Bytes, start: u64, over: bool) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let n = bytes.len()
+    let from_ = start
+    let i = start
+    while i < n {
+        let b = bytes.view_of()[i]
+        if b == 10 || b == 13 {
+            // The other half of a line break can still be on its way.
+            if b == 13 && i + 1 == n && !over { break }
+            out.push(std.text.from_utf8_lossy(bytes.view_of()[from_..i]))
+            if b == 13 && i + 1 < n && bytes.view_of()[i + 1] == 10 { i += 1 }
+            from_ = i + 1
+        }
+        i += 1
+    }
+    if over && from_ < n { out.push(std.text.from_utf8_lossy(bytes.view_of()[from_..n])); from_ = n }
+    (out, from_)
+}
+
+priv fn Events.line(mut e: Events, line: str, mut out: Vec<str>) {
+    let line = if line.starts_with("\u{FEFF}") { line[3..line.len()].clone() } else { line.clone() }
+    if line.is_empty() {
+        if e.some { e.count += 1; out.push(if e.name.is_empty() || e.name == "message" { e.data.clone() } else { "${e.name} ${e.data}" }) }
+        e.name = ""
+        e.data = ""
+        e.some = false
+        return
+    }
+    let colon = line.find(":") ?? line.len()
+    let value = line[std.num.min(colon + 1, line.len())..line.len()].clone()
+    if value.starts_with(" ") { value = value[1..value.len()].clone() }
+    match line[0..colon] {
+        "event" => e.name = value
+        "data" => { if e.some { e.data.push("\n") }; e.data.push(value); e.some = true }
+        _ => {}
+    }
+}
+
+/// The headers of the reply that is coming in and where its body starts, once they are complete.
+pub fn Wire.head(w: Wire) -> Option<(str, u64)> {
+    // The headers go in front of the body on Windows, and beside it on the other systems.
+    let from_ = if WINDOWS { w.out.view_of() } else { w.err.view_of() }
+    let text = std.text.from_utf8_lossy(from_[0..std.num.min(from_.len(), 65_536)])
+    let at: u64 = 0
+    let head = ""
+    // A redirect has its own.
+    while text[at..text.len()].starts_with("HTTP/") {
+        let end = std.num.min(ends_at(text, "\n\r\n", at), ends_at(text, "\n\n", at))
+        if end > text.len() { return .None }
+        head = text[at..end].clone()
+        at = end
+    }
+    if head.is_empty() { .None } else { .Some((head, if WINDOWS { at } else { 0 })) }
+}
+
+priv fn ends_at(text: str, mark: str, from_: u64) -> u64 { if (try text.find_from(mark, from_)) is .Ok(i) { i + mark.len() } else { text.len() + 1 } }
+
+/// The reply as far as it has come, if it is a stream. `ms` is how long it took.
+pub fn Wire.so_far(w: Wire, ms: u64) -> Option<Reply> {
+    let (head, at) = w.head()?
+    let words = head.split(" ")
+    let status: Option<i64> = if words.len() > 1 { try std.num.parse_i64(words[1].trim()) } else { .None }
+    let r = Reply { status: status ?? 0, micros: ms.to_i64() * 1000, head }
+    if !r.is_stream() || r.status == 0 { return .None }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(w.out.view_of()[at..w.out.len()])
+    r.body = std.bytes.Bytes.into_vec(move body)
+    .Some(r)
+}

@@ -1,0 +1,123 @@
+/// Reads what Postman exports: a collection, an environment, or everything at once in a zip or a single JSON file.
+namespace transfuse
+
+/// `broken` has the names of what could not be read.
+pub struct Backup { collections: Vec<std.json.Value>, envs: Vec<Env>, globals: Vec<Pair>, broken: Vec<str> }
+
+const FILE_MAX: u64 = 268_435_456
+
+pub fn read_backup(bytes: Vec<u8>) -> Option<Backup> {
+    let out = Backup { collections: [], envs: [], globals: [], broken: [] }
+    if bytes.len() > 4 && bytes[0] == 80 && bytes[1] == 75 {
+        for f in unzip(bytes)? {
+            let base = std.path.file_name_in(.Posix, f.name) ?? ""
+            // A Mac adds files that start with `._` to a zip.
+            if !base.ends_with(".json") || base.starts_with(".") || base == "archive.json" { continue }
+            let json: Option<std.json.Value> = .None
+            if f.data is .Some(data) { json = json_in(data) }
+            if json is .Some(json) { sort_out(json, mut out) } else { out.broken.push(f.name.clone()) }
+        }
+    } else {
+        sort_out(json_in(bytes)?, mut out)
+    }
+    if out.collections.is_empty() && out.broken.is_empty() && out.envs.is_empty() && out.globals.is_empty() { .None } else { .Some(out) }
+}
+
+/// JSON from a file, which a Windows program may have put a mark in front of. See `read_text`.
+priv fn json_in(bytes: Vec<u8>) -> Option<std.json.Value> {
+    let marked = bytes.len() > 2 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+    let start: u64 = if marked { 3 } else { 0 }
+    try std.json.decode_value_bytes(bytes[start..bytes.len()], 200)
+}
+
+/// Puts one file where it belongs, by what is in it.
+priv fn sort_out(root: std.json.Value, mut out: Backup) {
+    let inner = member(root, "collection")
+    let v = if inner.is_object() { inner } else { root.clone() }
+    if member(v, "collections").is_array() {
+        for c in list_of(v, "collections") { sort_out(c, mut out) }
+        for e in list_of(v, "environments") { sort_out(e, mut out) }
+        for g in list_of(v, "globals") { out.globals.push(value_of(g)) }
+    } else if member(v, "item").is_array() {
+        out.collections.push(v)
+    } else if member(v, "requests").is_array() {
+        out.broken.push("${text_of(v, "name")} (saved by an old Postman, so export it again from a newer one)")
+    } else if member(v, "values").is_array() {
+        if text_of(v, "_postman_variable_scope") == "globals" {
+            for g in list_of(v, "values") { out.globals.push(value_of(g)) }
+            return
+        }
+        let vars: Vec<Pair> = []
+        for x in list_of(v, "values") { vars.push(value_of(x)) }
+        out.envs.push(Env { name: text_of(v, "name"), vars })
+    }
+}
+
+priv fn value_of(v: std.json.Value) -> Pair {
+    Pair { name: text_of(v, "key"), value: text_of(v, "value"), off: !(member(v, "enabled").as_bool() ?? true) }
+}
+
+/// Turns every collection into requests. `taken` has the folders that are there already.
+pub fn import_backup(b: Backup, taken: Vec<str>) -> Imported {
+    let out = Imported { roots: taken.clone(), envs: b.envs.clone(), globals: b.globals.clone() }
+    for name in b.broken { note(mut out, name, "this couldn't be read") }
+    let known = Map.new<str, str>()
+    add_vars(b.globals, mut known)
+    for e in b.envs { add_vars(e.vars, mut known) }
+    for c in b.collections { add_collection(c, known, mut out) }
+    out
+}
+
+struct Zipped { name: str, data: Option<Vec<u8>> }
+
+/// The files in a zip. One that can't be read has no data.
+fn unzip(z: Vec<u8>) -> Option<Vec<Zipped>> {
+    if z.len() < 22 { return .None }
+    // The list of files is at the end, before a comment of up to 64 KB.
+    let end = z.len() - 22
+    let stop = if end > 65_535 { end - 65_535 } else { 0 }
+    while number(z, end, 4)? != 0x06054b50 {
+        if end == stop { return .None }
+        end -= 1
+    }
+    let count = number(z, end + 10, 2)?
+    let at = number(z, end + 16, 4)?
+    let out: Vec<Zipped> = []
+    let left = FILE_MAX
+    for _ in 0..count {
+        if number(z, at, 4)? != 0x02014b50 { return .None }
+        let size = number(z, at + 20, 4)?
+        let name_len = number(z, at + 28, 2)?
+        let name_at = at + 46
+        if name_at + name_len > z.len() { return .None }
+        let name = std.text.from_utf8_lossy(z[name_at..name_at + name_len])
+        let data: Option<Vec<u8>> = .None
+        // The file's own header can have a name and extras of another length.
+        let head = number(z, at + 42, 4)?
+        let locked = number(z, at + 8, 2)? % 2 == 1
+        if !locked && number(z, head, 4) == .Some(0x04034b50) {
+            let from_ = head + 30 + (number(z, head + 26, 2) ?? 0) + (number(z, head + 28, 2) ?? 0)
+            if from_ + size <= z.len() { data = unpack(z[from_..from_ + size], number(z, at + 10, 2)?, left) }
+        }
+        if data is .Some(d) {
+            if std.hash.crc32(d).to_u64() != number(z, at + 16, 4)? { data = .None } else { left -= d.len() }
+        }
+        out.push(Zipped { name, data })
+        at = name_at + name_len + number(z, at + 30, 2)? + number(z, at + 32, 2)?
+    }
+    .Some(out)
+}
+
+priv fn unpack(from_: [u8], how: u64, max: u64) -> Option<Vec<u8>> {
+    if how == 0 && from_.len() <= max { return .Some(from_.to_vec()) }
+    if how != 8 { return .None }
+    try std.compress.deflate.inflate(from_, std.compress.deflate.Options { max_out: max })
+}
+
+/// A number of `n` bytes, the lowest first.
+priv fn number(z: Vec<u8>, at: u64, n: u64) -> Option<u64> {
+    if at + n > z.len() { return .None }
+    let out: u64 = 0
+    for i in 0..n { out = out * 256 + z[at + n - 1 - i].to_u64() }
+    .Some(out)
+}

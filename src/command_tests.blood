@@ -1,0 +1,12 @@
+namespace transfuse
+
+test "a printed line has no secrets and nothing for a terminal to act on" {
+    let vars = Map.new<str, str>()
+    for (name, value) in [("host", "a.test"), ("api_token", "s3cret"), ("empty_key", "")] { vars.insert(name.clone(), value.clone()) }
+    let late = Map.new<str, str>()
+    late.insert("id", "${FROM_REPLY}r9")
+    late.insert("mail", "${FROM_ROW}b@a.test")
+    late.insert("password", "${FROM_ROW}pw")
+    assert without_secrets("a.test s3cret r9 b@a.test pw", vars, late) == "a.test $HIDDEN $HIDDEN b@a.test $HIDDEN"
+    assert printable("a\n::b\u{1B}[2Jé\u{9B}") == "a ::b [2Jé "
+}

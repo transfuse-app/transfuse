@@ -1,0 +1,416 @@
+/// Turns a collection exported from Postman into requests, from its v2.0 or v2.1 format.
+namespace transfuse
+
+/// What an import brings. `vars` has the values of folders, and `globals` the ones for every request.
+pub struct Imported {
+    list: Vec<Saved> = []
+    notes: Vec<str> = []
+    envs: Vec<Env> = []
+    vars: Vec<(str, Vec<Pair>)> = []
+    globals: Vec<Pair> = []
+    /// The folders that the collections went into, after the ones that were there before.
+    roots: Vec<str> = []
+}
+
+pub struct Env { name: str, vars: Vec<Pair> }
+
+/// What a request gets from the collection and folders it is in.
+priv struct Around { path: str, auth: std.json.Value }
+
+/// Adds the requests of one collection. `known` has the values that come from outside it.
+priv fn add_collection(root: std.json.Value, known: Map<str, str>, mut out: Imported) {
+    let path = add_root(text_of(member(root, "info"), "name"), mut out)
+    let vars: Vec<Pair> = []
+    for v in list_of(root, "variable") {
+        let key = text_of(v, "key")
+        if key.is_empty() { key = text_of(v, "id") }
+        vars.push(Pair { name: key, value: text_of(v, "value"), off: off(v) })
+    }
+    let known = known.clone()
+    add_vars(vars, mut known)
+    if !vars.is_empty() { out.vars.push((path.clone(), vars)) }
+    walk(root, Around { path, auth: member(root, "auth") }, known, mut out)
+}
+
+/// Writes what was imported. Returns how many requests were saved, and what the user should know.
+pub fn keep_import(folder: str, got: Imported, mut saved: Vec<Saved>) -> (u64, Vec<str>) needs { std.sys.Fs } {
+    let notes = got.notes.clone()
+    let count: u64 = 0
+    for item in got.list {
+        if (try save_new(folder, item.name, item.request)) is .Err(_) { return (count, notes) }
+        saved.push(item.clone())
+        count += 1
+    }
+    for (dir, vars) in got.vars {
+        if (try replace_file(std.path.join(folder, "$dir/$SHARED.env"), pairs_text(vars))) is .Err(_) { notes.push("$dir: its variables couldn't be saved") }
+    }
+    let envs = envs_in(folder)
+    for e in got.envs {
+        let text = pairs_text(e.vars)
+        // The same environment again, from another export.
+        if read_text(std.path.join(folder, "${file_name(e.name)}.env")) is .Some(there) && there == text { continue }
+        let name = free_env(envs, e.name, "")
+        if (try replace_file(std.path.join(folder, "$name.env"), text)) is .Err(_) { notes.push("$name: this environment couldn't be saved") } else { envs.push(name) }
+    }
+    if got.globals.is_empty() { return (count, notes) }
+    // Values for every request go after the ones that are there.
+    let path = std.path.join(folder, "$SHARED.env")
+    let have = read_text(path) ?? ""
+    let new: Vec<Pair> = []
+    for g in got.globals {
+        let kept = false
+        for p in pairs_in(have) { if p.name == g.name { kept = true; if p.value != g.value && !g.off { notes.push("{{${g.name}}} already had another value for all requests, which was kept") } } }
+        if !kept { new.push(g.clone()) }
+    }
+    if new.is_empty() { return (count, notes) }
+    if !have.is_empty() && !have.ends_with("\n") { have.push("\n") }
+    if (try replace_file(path, "$have${pairs_text(new)}")) is .Err(_) { notes.push("The global variables couldn't be saved") }
+    (count, notes)
+}
+
+/// A new folder for a collection.
+priv fn add_root(name: str, mut out: Imported) -> str {
+    // A slash in a collection's name doesn't make two folders.
+    let clean = clean_folder(name.replace("/", " "))
+    if clean.is_empty() { clean = "Collection" }
+    let n: u64 = 1
+    let path = clean.clone()
+    while true {
+        let taken = false
+        for r in out.roots { if same_name(r, path) { taken = true } }
+        if !taken { break }
+        n += 1
+        path = "$clean $n"
+    }
+    out.roots.push(path.clone())
+    path
+}
+
+/// Values that are empty are kept outside the file, so they don't count.
+priv fn add_vars(pairs: Vec<Pair>, mut vars: Map<str, str>) {
+    for p in pairs { if !p.off && !p.value.is_empty() { vars.insert(p.name.clone(), p.value.clone()) } }
+}
+
+priv fn walk(at: std.json.Value, around: Around, known: Map<str, str>, mut out: Imported) {
+    if has_script(at) { note(mut out, around.path, "scripts were left out") }
+    for item in list_of(at, "item") {
+        if item.get_view("item") is .Some(_) {
+            let path = below(around.path, text_of(item, "name"))
+            let auth = member(item, "auth")
+            if auth.is_null() { auth = around.auth.clone() }
+            walk(item, Around { path, auth }, known, mut out)
+        } else if item.get_view("request") is .Some(r) {
+            let path = free_in(out, around.path, text_of(item, "name"))
+            if has_script(item) { note(mut out, path, "scripts were left out") }
+            let made = request_of(r, path, around.auth, Map.new<str, str>(), mut out)
+            keep(mut out, made, path, known)
+        }
+    }
+}
+
+/// The folder `name` in the folder `path`.
+priv fn below(path: str, name: str) -> str {
+    let clean = clean_folder(name.replace("/", " "))
+    join_name(path, if clean.is_empty() { "Folder" } else { clean })
+}
+
+/// A name for a request that no other one in the folder `path` has.
+priv fn free_in(out: Imported, path: str, name: str) -> str {
+    let clean = file_name(name)
+    free_name(out.list, join_name(path, if clean.is_empty() { "Request" } else { clean }), .None)
+}
+
+priv fn keep(mut out: Imported, made: Request, path: str, known: Map<str, str>) {
+    let made = made.clone()
+    for was in disarm(mut made) { note(mut out, path, "choose the file to send again, under Body. It was $was") }
+    for name in left_in("${made.url}\n${made.headers}\n${made.body}") {
+        let line = "{{$name}} has no value. Add it under Variables."
+        if !known.contains(name) && !out.notes.contains(line) { out.notes.push(line) }
+    }
+    out.list.push(Saved { name: path.clone(), request: made.clone() })
+}
+
+/// `vars` has only what belongs to this one request. Other names are filled in when it is sent.
+priv fn request_of(r: std.json.Value, path: str, around: std.json.Value, vars: Map<str, str>, mut out: Imported) -> Request {
+    let made = Request {}
+    // The short form of a request is only its address.
+    if r.as_str() is .Some(url) {
+        made.url = fill(url, vars, false)
+        return made
+    }
+    let method = text_of(r, "method").trim().clone()
+    if method.is_empty() { method = "GET" }
+    if is_method(method) { made.method = method } else { note(mut out, path, "method $method became GET") }
+    made.url = fill(url_of(member(r, "url")), vars, false)
+    for v in list_of(member(r, "url"), "query") { if off(v) { add_off(mut made, OFF_QUERY, v, vars) } }
+
+    let typed = false
+    let signed = false
+    // Old exports keep the headers as text.
+    if member(r, "header").as_str() is .Some(text) { made.headers = fill(text.trim(), vars, false) }
+    for h in list_of(r, "header") {
+        let key = fill(text_of(h, "key"), vars, false)
+        if key.trim().is_empty() { continue }
+        if !off(h) {
+            if same_name(key.trim(), "content-type") { typed = true }
+            if same_name(key.trim(), "authorization") { signed = true }
+        }
+        add_header(mut made, key, fill(text_of(h, "value"), vars, false), off(h))
+    }
+
+    let auth = member(r, "auth")
+    if auth.is_null() { auth = around.clone() }
+    if !signed { sign(mut made, auth, path, vars, mut out) }
+    let kind = set_body(mut made, member(r, "body"), path, vars, mut out)
+    if !typed && !kind.is_empty() { add_header(mut made, "Content-Type", kind, false) }
+
+    made
+}
+
+priv fn add_header(mut r: Request, key: str, value: str, disabled: bool) {
+    if !r.headers.is_empty() { r.headers.push("\n") }
+    let line = "${key.trim()}: ${value}".replace("\r", "").replace("\n", " ")
+    r.headers.push(if disabled { "# $line" } else { line })
+}
+
+/// Keeps a row that is off, for the table.
+priv fn add_off(mut r: Request, mark: str, v: std.json.Value, vars: Map<str, str>) {
+    if !r.headers.is_empty() { r.headers.push("\n") }
+    r.headers.push("$mark${escaped(fill(text_of(v, "key"), vars, false))}=${escaped(fill(text_of(v, "value"), vars, false))}")
+}
+
+priv fn url_of(url: std.json.Value) -> str {
+    if url.as_str() is .Some(text) { return text }
+    let raw = text_of(url, "raw")
+    // `/users/:id` has the value of `id` in a list of its own.
+    for v in list_of(url, "variable") {
+        let key = text_of(v, "key")
+        let value = text_of(v, "value")
+        if key.is_empty() || value.is_empty() { continue }
+        let out = ""
+        let query = raw.find("?") ?? raw.len()
+        let first = true
+        let path = raw[0..query].clone()
+        for part in path.split("/") {
+            if !first { out.push("/") }
+            first = false
+            out.push(if part == ":$key" { value } else { part })
+        }
+        out.push(raw[query..raw.len()])
+        raw = out
+    }
+    raw
+}
+
+/// Turns Postman's sign-in settings into a header, or into part of the address.
+priv fn sign(mut r: Request, auth: std.json.Value, path: str, vars: Map<str, str>, mut out: Imported) {
+    let kind = text_of(auth, "type")
+    match kind {
+        "" | "noauth" => {}
+        "bearer" => add_header(mut r, "Authorization", "Bearer ${fill(setting_of(auth, kind, "token"), vars, false)}", false)
+        "basic" => {
+            let pair = "${fill(setting_of(auth, kind, "username"), vars, false)}:${fill(setting_of(auth, kind, "password"), vars, false)}"
+            // With names still to be filled in, it is encoded when it is sent.
+            add_header(mut r, "Authorization", "Basic ${if left_in(pair).is_empty() { basic(pair) } else { pair }}", false)
+        }
+        "apikey" => {
+            if fill(setting_of(auth, kind, "in"), vars, false) == "query" {
+                r.url.push(if r.url.contains("?") { "&" } else { "?" })
+                r.url.push("${escaped(fill(setting_of(auth, kind, "key"), vars, false))}=${escaped(fill(setting_of(auth, kind, "value"), vars, false))}")
+            } else {
+                add_header(mut r, fill(setting_of(auth, kind, "key"), vars, false), fill(setting_of(auth, kind, "value"), vars, false), false)
+            }
+        }
+        "digest" | "ntlm" => {
+            let name = setting_of(auth, kind, "username")
+            let domain = setting_of(auth, kind, "domain")
+            if !domain.is_empty() { name = "$domain\\$name" }
+            r.headers = with_sign_in(r.headers, if kind == "ntlm" { .Ntlm } else { .Digest }, [
+                Pair { name: "username", value: fill(name, vars, false) }, Pair { name: "password", value: fill(setting_of(auth, kind, "password"), vars, false) }])
+        }
+        "awsv4" => {
+            let all: Vec<Pair> = []
+            for (ours, theirs) in [("key", "accessKey"), ("secret", "secretKey"), ("region", "region"), ("service", "service"), ("token", "sessionToken")] {
+                all.push(Pair { name: ours.clone(), value: fill(setting_of(auth, kind, theirs), vars, false) })
+            }
+            r.headers = with_sign_in(r.headers, .Aws, all)
+        }
+        "oauth2" => {
+            let all: Vec<Pair> = []
+            let grant = setting_of(auth, kind, "grant_type")
+            all.push(Pair { name: "grant", value: match grant {
+                "client_credentials" => "client_credentials"
+                "password_credentials" | "password" => "password"
+                // Postman leaves its default out.
+                "" | "authorization_code" | "authorization_code_with_pkce" => "authorization_code"
+                _ => { note(mut out, path, "the $grant kind of OAuth 2.0 isn't supported"); return }
+            } })
+            if setting_of(auth, kind, "accessTokenUrl").is_empty() {
+                let token = setting_of(auth, kind, "accessToken")
+                if token.is_empty() { note(mut out, path, "the OAuth 2.0 sign-in has no token address") } else { add_header(mut r, "Authorization", "Bearer ${fill(token, vars, false)}", false) }
+                return
+            }
+            for (ours, theirs) in [("token_url", "accessTokenUrl"), ("auth_url", "authUrl"), ("client_id", "clientId"), ("client_secret", "clientSecret"), ("scope", "scope"), ("username", "username"), ("password", "password")] {
+                if (ours == "auth_url" && all[0].value != "authorization_code") || ((ours == "username" || ours == "password") && all[0].value != "password") { continue }
+                all.push(Pair { name: ours.clone(), value: fill(setting_of(auth, kind, theirs), vars, false) })
+            }
+            let back = setting_of(auth, kind, "redirect_uri")
+            if all[0].value == "authorization_code" {
+                // A page on the web can't hand the code to this app.
+                if port_of(back) is .Some(_) { all.push(Pair { name: "callback", value: back }) } else { note(mut out, path, "to sign in, allow $CALLBACK as a callback at the sign-in service") }
+            }
+            if setting_of(auth, kind, "client_authentication") == "body" { all.push(Pair { name: "client_auth", value: "body" }) }
+            if setting_of(auth, kind, "addTokenTo") == "queryParams" { all.push(Pair { name: "add_to", value: "query" }) }
+            let prefix = setting_of(auth, kind, "headerPrefix").trim().clone()
+            if !prefix.is_empty() && prefix != "Bearer" { all.push(Pair { name: "prefix", value: prefix }) }
+            for list in ["authRequestParams", "tokenRequestParams"] {
+                for p in setting_list(auth, kind, list) {
+                    let name = text_of(p, "key")
+                    if name.is_empty() || !(member(p, "enabled").as_bool() ?? true) || !value_in(all, name).is_empty() { continue }
+                    all.push(Pair { name, value: fill(text_of(p, "value"), vars, false) })
+                }
+            }
+            r.headers = with_sign_in(r.headers, .OAuth, all)
+        }
+        _ => note(mut out, path, "$kind sign-in isn't supported")
+    }
+}
+
+/// v2.1 keeps the settings as a list of keys and values, and v2.0 as an object.
+priv fn setting_of(auth: std.json.Value, kind: str, name: str) -> str {
+    let all = member(auth, kind)
+    if !all.is_array() { return text_of(all, name) }
+    for v in list_of(auth, kind) { if text_of(v, "key") == name { return text_of(v, "value") } }
+    ""
+}
+
+/// A setting that is a list by itself.
+priv fn setting_list(auth: std.json.Value, kind: str, name: str) -> Vec<std.json.Value> {
+    for v in list_of(auth, kind) { if text_of(v, "key") == name { return list_of(v, "value") } }
+    list_of(member(auth, kind), name)
+}
+
+/// Sets the body and returns the content type it needs, or nothing.
+priv fn set_body(mut r: Request, body: std.json.Value, path: str, vars: Map<str, str>, mut out: Imported) -> str {
+    if off(body) { return "" }
+    match text_of(body, "mode") {
+        "raw" => {
+            r.body = fill(text_of(body, "raw"), vars, false)
+            if r.body.is_empty() { return "" }
+            return match text_of(member(member(body, "options"), "raw"), "language") {
+                "json" => "application/json"
+                "xml" => "application/xml"
+                "html" => "text/html"
+                "javascript" => "application/javascript"
+                _ => ""
+            }
+        }
+        "urlencoded" => {
+            for v in list_of(body, "urlencoded") {
+                if off(v) { add_off(mut r, OFF_FORM, v, vars); continue }
+                if !r.body.is_empty() { r.body.push("&") }
+                r.body.push("${escaped(fill(text_of(v, "key"), vars, false))}=${escaped(fill(text_of(v, "value"), vars, false))}")
+            }
+            return "application/x-www-form-urlencoded"
+        }
+        "graphql" => {
+            let g = member(body, "graphql")
+            let given = member(g, "variables")
+            let made = Graph { query: fill(text_of(g, "query"), vars, false), vars: fill(if given.is_object() { given.encode() } else { text_of(g, "variables") }, vars, false), op: text_of(g, "operationName") }
+            r.headers = with_mark(r.headers, true)
+            r.body = made.text()
+            return "application/json"
+        }
+        "formdata" => {
+            for v in list_of(body, "formdata") {
+                let row = Row { name: fill(text_of(v, "key"), vars, false), value: fill(text_of(v, "value"), vars, false) }
+                if text_of(v, "type") == "file" {
+                    // A collection from someone else could name any file on this computer, so the user picks it.
+                    let was = text_of(v, "src")
+                    if was.is_empty() { for one in list_of(v, "src") { if one.as_str() is .Some(text) { was = text; break } } }
+                    row = Row { name: row.name.clone(), file: true }
+                    note(mut out, path, "choose the file for ${row.name} again, under Body${if was.is_empty() { "" } else { ". It was $was" }}")
+                }
+                if !r.body.is_empty() { r.body.push("\n") }
+                r.body.push("${if off(v) { "# " } else { "" }}${piece_of(row, .Parts)}")
+            }
+            return if r.body.is_empty() { "" } else { PARTS_TYPE }
+        }
+        "file" => {
+            r.body = "< "
+            let was = text_of(member(body, "file"), "src")
+            note(mut out, path, "choose the file to send again, under Body${if was.is_empty() { "" } else { ". It was $was" }}")
+        }
+        _ => {}
+    }
+    ""
+}
+
+priv fn has_script(item: std.json.Value) -> bool {
+    for e in list_of(item, "event") {
+        let exec = member(member(e, "script"), "exec")
+        if exec.as_str() is .Some(text) && !text.trim().is_empty() { return true }
+        for line in list_of(member(e, "script"), "exec") {
+            if line.as_str() is .Some(text) && !text.trim().is_empty() { return true }
+        }
+    }
+    false
+}
+
+priv fn note(mut out: Imported, path: str, text: str) {
+    out.notes.push("$path: $text")
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(m) { m.to_owned() } else { .Null }
+}
+
+priv fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let all = member(v, key)
+    let i: u64 = 0
+    while all.at_view(i) is .Some(x) {
+        out.push(x.to_owned())
+        i += 1
+    }
+    out
+}
+
+/// A member as text. Numbers and booleans keep the way they are written.
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    let m = member(v, key)
+    match m {
+        .Str { value } => value.clone()
+        .Number { .. } | .Bool { .. } => m.encode()
+        _ => ""
+    }
+}
+
+priv fn off(v: std.json.Value) -> bool { member(v, "disabled").as_bool() ?? false }
+
+/// Text for a form or a query. Names that are still to be filled in, such as `{{my name}}`, stay readable.
+priv fn escaped(text: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 123 && text[i..text.len()].starts_with("{{") {
+            let end = text.find_from("}}", i) ?? i
+            let name = end > i
+            for k in i..end { let c = text.byte(k); if c < 32 || c == 34 || c == 35 || c == 37 || c == 38 || c == 43 || c == 61 { name = false } }
+            if name { out.push(text[i..end + 2]); i = end + 2; continue }
+        }
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 45 || b == 46 || b == 95 || b == 126 || b == 123 || b == 125
+        if plain {
+            out.push(text[i..i + 1])
+        } else {
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("%${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        }
+        i += 1
+    }
+    out
+}

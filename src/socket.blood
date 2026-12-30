@@ -1,0 +1,193 @@
+/// WebSockets. An address that starts with `ws://` or `wss://` opens one.
+namespace transfuse
+
+pub fn is_socket(url: str) -> bool {
+    let low = low(url.trim())
+    low.starts_with("ws://") || low.starts_with("wss://")
+}
+
+/// The largest message to take in.
+priv const MESSAGE_MAX: u64 = 67_108_864
+/// How long to wait for a connection, and for the server to say goodbye.
+priv const OPEN_MS: u64 = 30_000
+priv const CLOSE_MS: u64 = 2_000
+/// How much of the server's first answer to keep.
+priv const HEAD_MAX: u64 = 65_536
+
+pub enum News {
+    /// The connection is open. This is what the server answered first.
+    Opened(str)
+    Text(str)
+    Binary(Vec<u8>)
+    /// It is over, and why. Before `Opened`, that means it never opened.
+    Closed(str)
+}
+
+pub linear struct Socket {
+    pipe: Pipe
+    client: http.WsClient
+    head: std.bytes.Bytes
+    opened: bool
+    /// When to give up waiting, or 0.
+    until_ms: u64
+}
+
+/// What the handshake needs from a request: the host, the protocol and the other headers.
+fn socket_headers(r: Request) -> Result<(str, Option<str>, Vec<(str, str)>), str> {
+    let host = ""
+    let protocol: Option<str> = .None
+    let out: Vec<(str, str)> = []
+    let agent = false
+    match sign_in_of(r.headers).0 {
+        .Digest | .Ntlm | .Aws => return .Err("A WebSocket can't use this kind of sign-in. Basic, a token and OAuth 2.0 work.")
+        _ => {}
+    }
+    for (name, value) in r.header_pairs() {
+        match low(name) {
+            "host" => host = value.clone()
+            "sec-websocket-protocol" => protocol = if value.is_empty() { .None } else { .Some(value.clone()) }
+            // These belong to the handshake, and copied headers often have them.
+            "upgrade" | "connection" | "content-length" | "content-type" | "transfer-encoding" | "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-extensions" | "sec-websocket-accept" => {}
+            _ => {
+                if same_name(name, "user-agent") { agent = true }
+                out.push((name.clone(), value.clone()))
+            }
+        }
+    }
+    if !agent { out.push(("User-Agent", AGENT)) }
+    .Ok((host, protocol, out))
+}
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } {
+    let out: [u8; 4] = [0, 0, 0, 0]
+    let got: Option<Vec<u8>> = try std.sys.Random.bytes(4)
+    let got = got ?? []
+    for i in 0..std.num.min(got.len(), 4) { out[i] = got[i] }
+    out
+}
+
+pub fn Socket.open(r: Request) -> Result<Socket, str> needs { std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let made: Result<http.Url, http.WsError> = try http.ws_parse_url(r.url.trim().replace(" ", "%20"))
+    let .Ok(at) = made else { return .Err("This address isn't right for a WebSocket. It should look like wss://example.com/path") }
+    let tls = at.scheme is .Https
+    let port = at.port
+    let (host, protocol, headers) = match socket_headers(r) { .Ok(h) => h, .Err(why) => return .Err(why) }
+    if host.is_empty() { host = if port == (if tls { 443 } else { 80 }) { at.host.clone() } else { "${at.host}:$port" } }
+    let nonce: [u8; 16] = [0; 16]
+    let random: Option<Vec<u8>> = try std.sys.Random.bytes(16)
+    let random = random ?? []
+    for i in 0..std.num.min(random.len(), 16) { nonce[i] = random[i] }
+    let limits = http.WsClientConfig { max_frame_bytes: MESSAGE_MAX, max_message_bytes: MESSAGE_MAX }
+    let client: Result<http.WsClient, http.WsError> = try http.WsClient.connect(host, at.target, nonce, headers, protocol, limits)
+    let client = match move client {
+        .Ok(c) => move c
+        .Err(.BadHeader { why }) if why.contains("Protocol") => return .Err("Sec-WebSocket-Protocol can have one name")
+        .Err(.BadHeader { .. }) => return .Err("One of the headers has a character that isn't allowed")
+        .Err(_) => return .Err("This address isn't right for a WebSocket. It should look like wss://example.com/path")
+    }
+    let pipe: Option<Pipe> = try Pipe.open(at.host, port, tls)
+    let .Some(pipe) = move pipe else {
+        return .Err(match std.os.target() {
+            .Linux => "Could not start ${if tls { "openssl" } else { "bash" }}. WebSockets need it."
+            .Windows => "Could not start PowerShell. WebSockets need it."
+            _ => "Could not start Perl. WebSockets need it."
+        })
+    }
+    .Ok(Socket { pipe: move pipe, client: move client, head: std.bytes.Bytes.new(), opened: false, until_ms: now_ms() + OPEN_MS })
+}
+
+/// Sends what waits and takes in what has come, without waiting. Says whether the connection is over.
+pub fn Socket.pump(mut s: Socket, mut news: Vec<News>) -> bool needs { std.sys.Random, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let over = s.pipe.pump(mut got)
+    if !s.opened && s.head.len() < HEAD_MAX { s.head.push_bytes(got.view_of()) }
+    let events: Vec<http.WsEvent> = []
+    let broken: Result<(), http.WsError> = try s.client.receive(got.view_of(), mut events)
+    let closed: Option<str> = .None
+    for e in move events {
+        match move e {
+            .Opened { .. } => {
+                s.opened = true
+                s.until_ms = 0
+                let all = std.text.from_utf8_lossy(s.head)
+                news.push(.Opened(all[0..all.find("\r\n\r\n") ?? all.len()].clone()))
+            }
+            .Message(.Text(text)) => news.push(.Text(move text))
+            .Message(.Binary(bytes)) => news.push(.Binary(move bytes))
+            .Closed(.Clean(.Status { code, reason })) => closed = .Some(if reason.is_empty() { "$code" } else { "$code $reason" })
+            .Closed(.Clean(.NoStatus)) => closed = .Some("")
+            _ => {}
+        }
+    }
+    while s.client.has_pending_reply() { let _ = s.client.encode_next_reply(mask()) }
+    let gone = !s.flush()
+    if broken is .Err(why) { news.push(.Closed(s.trouble(why))); return true }
+    if closed is .Some(what) {
+        news.push(.Closed(if s.until_ms > 0 { "Closed" } else if what.is_empty() { "The server closed the connection" } else { "The server closed the connection: $what" }))
+        return true
+    }
+    if over || gone {
+        news.push(.Closed(if !s.opened { if s.head.is_empty() { s.pipe.why() } else { "The server closed the connection before the WebSocket was open" } } else if s.until_ms > 0 { "Closed" } else { "The connection was lost" }))
+        return true
+    }
+    if s.until_ms > 0 && now_ms() > s.until_ms {
+        news.push(.Closed(if s.opened { "Closed" } else { "The server didn't answer within ${OPEN_MS / 1000} seconds" }))
+        return true
+    }
+    false
+}
+
+/// Sends what fits for now. Says whether the connection still takes it.
+priv fn Socket.flush(mut s: Socket) -> bool {
+    while s.client.has_tx() {
+        let n = s.pipe.write(s.client.tx_view())
+        let .Some(n) = n else { return false }
+        if n == 0 { return true }
+        s.client.consume_tx(n)
+    }
+    true
+}
+
+/// What to say about an answer that isn't right.
+priv fn Socket.trouble(s: Socket, e: http.WsError) -> str {
+    match e {
+        .BadUpgrade { status, .. } if status != 101 && status != 0 => {
+            let all = std.text.from_utf8_lossy(s.head)
+            let line = all[0..all.find("\r\n") ?? all.len()]
+            let gap = line.find(" ") ?? 0
+            let end = all.find("\r\n\r\n") ?? all.len()
+            let body = all[std.num.min(end + 4, all.len())..all.len()].trim()
+            let shown = if body.is_empty() || body.contains("\0") { "" } else { "\n\n${body[0..std.text.floor_char_boundary(body, std.num.min(body.len(), 1000))]}" }
+            "The server didn't open a WebSocket. It answered ${line[gap..line.len()].trim()}$shown"
+        }
+        .BadUpgrade { .. } | .BadAcceptKey | .HeaderTooLarge { .. } => "The server's answer isn't one that opens a WebSocket"
+        .TooLarge { .. } => "The server sent a message of more than ${MESSAGE_MAX / 1_048_576} MB, so the connection was closed"
+        .InvalidUtf8 => "The server sent text that isn't valid UTF-8, so the connection was closed"
+        _ => "The server sent something that isn't a WebSocket message, so the connection was closed"
+    }
+}
+
+/// Queues a message. It goes out with the next `pump`.
+pub fn Socket.say(mut s: Socket, text: str) needs { std.sys.Random } { let _: Option<()> = try s.client.send_text(text, mask()) }
+
+/// Says goodbye. `pump` tells when that is done.
+pub fn Socket.close(mut s: Socket) needs { std.sys.Random, std.sys.Clock } {
+    let _: Option<()> = try s.client.close(http.WsClose.normal(), mask())
+    let _ = s.flush()
+    s.until_ms = now_ms() + CLOSE_MS
+}
+
+pub fn Socket.drop(move s: Socket) needs { std.sys.Process } {
+    let Socket { pipe, .. } = move s
+    Pipe.drop(move pipe)
+}
+
+/// The time of day here, such as `14:03:59`.
+pub fn clock() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let zone: Option<i64> = try std.sys.Clock.zone_offset(now)
+    let s = ((now.ns / 1_000_000_000 + (zone ?? 0)) % 86_400).to_u64()
+    "${pair(s / 3600)}:${pair(s / 60 % 60)}:${pair(s % 60)}"
+}
+
+priv fn pair(n: u64) -> str { "${n / 10}${n % 10}" }

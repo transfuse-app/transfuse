@@ -1,0 +1,101 @@
+/// The rows of a CSV or JSON file, for a run that goes through a folder once for each of them.
+namespace transfuse
+
+pub const ROWS_MAX: u64 = 10_000
+priv const DATA_MAX: u64 = 10_000_000
+
+/// Reads the rows of a file, each with the names of its columns, or says what is wrong with it.
+pub fn read_data(path: str) -> Result<Vec<Vec<Pair>>, str> needs { std.sys.Fs } {
+    let about: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(about) = about else { return .Err("The file isn't there: $path") }
+    if about.len > DATA_MAX { return .Err("The file is too large. It can be up to 10 MB.") }
+    let .Some(text) = read_text(path) else { return .Err("The file can't be read. It has to be text, saved as UTF-8.") }
+    let json = low(path).ends_with(".json")
+    let read = if json { json_rows(text) } else { csv_rows(text) }
+    if read is .Ok(rows) {
+        if rows.is_empty() { return .Err("The file has no rows${if json { "" } else { " below the names of its columns" }}.") }
+        if rows.len() > ROWS_MAX { return .Err("The file has ${rows.len()} rows. A run can have up to $ROWS_MAX.") }
+    }
+    read
+}
+
+fn json_rows(text: str) -> Result<Vec<Vec<Pair>>, str> {
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(text), 200)
+    let .Some(all) = read else { return .Err("The file isn't correct JSON.") }
+    let out: Vec<Vec<Pair>> = []
+    let i: u64 = 0
+    while all.at_view(i) is .Some(v) {
+        i += 1
+        if v is .Object { keys, values } {
+            let row: Vec<Pair> = []
+            for k in 0..keys.len() { row.push(Pair { name: keys[k].trim().clone(), value: values[k].as_str() ?? values[k].encode() }) }
+            out.push(row)
+        } else { return .Err("Item $i of the list isn't an object such as {\"name\": \"Ada\"}.") }
+    }
+    if !all.is_array() { return .Err("The JSON has to be a list of objects, such as [{\"name\": \"Ada\"}].") }
+    .Ok(out)
+}
+
+/// The first line has the names. A value in quotes can have commas, line breaks and doubled quotes.
+fn csv_rows(text: str) -> Result<Vec<Vec<Pair>>, str> {
+    let names: Vec<str> = []
+    let out: Vec<Vec<Pair>> = []
+    let cells: Vec<str> = []
+    let at: u64 = 0
+    let line: u64 = 1
+    while at < text.len() {
+        let began = line
+        // A line without anything in it isn't a row.
+        let blank = true
+        cells.clear()
+        while true {
+            let cell = ""
+            if at < text.len() && text.byte(at) == 34 {
+                blank = false
+                while true {
+                    let .Some(end) = at_quote(text, at + 1) else { return .Err("The quotes that start in line $line don't end.") }
+                    let part = text[at + 1..end]
+                    for i in 0..part.len() { if part.byte(i) == 10 { line += 1 } }
+                    cell.push(part)
+                    at = end + 1
+                    if at >= text.len() || text.byte(at) != 34 { break }
+                    // Two quotes stand for one.
+                    cell.push("\"")
+                }
+            }
+            let from_ = at
+            while at < text.len() && text.byte(at) != 44 && text.byte(at) != 10 { at += 1 }
+            cell.push(trim_cr(text[from_..at]))
+            if !cell.is_empty() { blank = false }
+            cells.push(cell)
+            let more = at < text.len() && text.byte(at) == 44
+            at += 1
+            if !more { break }
+            blank = false
+        }
+        line += 1
+        if blank { continue }
+        if names.is_empty() {
+            for c in cells {
+                let name = c.trim().clone()
+                if !name.is_empty() && names.contains(name) { return .Err("Two columns have the name $name.") }
+                names.push(name)
+            }
+            continue
+        }
+        if cells.len() != names.len() { return .Err("Line $began has ${cells.len()} of the ${names.len()} columns.") }
+        let row: Vec<Pair> = []
+        for i in 0..cells.len() { if !names[i].is_empty() { row.push(Pair { name: names[i].clone(), value: cells[i].clone() }) } }
+        out.push(row)
+    }
+    .Ok(out)
+}
+
+priv fn at_quote(text: str, from_: u64) -> Option<u64> { try text.find_from("\"", from_) }
+
+/// Puts the values of a row in, over the ones that are there.
+pub fn Carry.with_row(c: Carry, row: Vec<Pair>) -> Carry {
+    let out = Carry { env: c.env.clone(), vals: c.vals.clone() }
+    for p in row { out.vals.insert(p.name.clone(), "$FROM_ROW${p.value}") }
+    out
+}

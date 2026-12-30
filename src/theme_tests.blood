@@ -1,0 +1,35 @@
+namespace transfuse.app
+
+test "the window is dark, light or like the system, and remembers it" {
+    provide { std.sys.MemFs } {
+        let s = App.start("/box")
+        assert s.theme is .System && !s.is_light()
+        s.light = true
+        assert s.is_light()
+        tell(mut s, .Theme(2))
+        assert !s.is_light() && transfuse.theme_in("/box") is .Dark
+        s.light = false
+        tell(mut s, .Theme(1))
+        assert s.is_light() && App.start("/box").theme is .Light
+        tell(mut s, .Theme(0))
+        assert !s.is_light() && App.start("/box").theme is .System
+    }
+    assert transfuse.says_light("(<<uint32 2>>,)") && transfuse.says_light("(<<uint32 0>>,)")
+    assert !transfuse.says_light("(<<uint32 1>>,)") && !transfuse.says_light("")
+}
+
+test "every text can be read on the light surfaces" {
+    let p = LIGHT
+    for ink in [p.ink, p.name, p.quiet, p.green, p.amber, p.blue, p.purple, p.red, p.teal, p.property, p.string, p.number, p.keyword] {
+        for back in [p.back, p.panel, p.edge] { assert ui.tokens.contrast_ratio(ink, back) >= 4.5 }
+    }
+    // Hints and line numbers are weaker on purpose.
+    assert ui.tokens.contrast_ratio(p.faint, p.back) >= 3.0
+}
+
+test "the red button and the red texts can be read" {
+    for p in [DARK, LIGHT] {
+        assert ui.tokens.contrast_ratio(0xffffff, p.button) >= 4.5 && ui.tokens.contrast_ratio(0xffffff, p.button_over) >= 4.5
+        assert ui.tokens.contrast_ratio(p.red, p.back) >= 4.5 && ui.tokens.contrast_ratio(p.red, p.edge) >= 4.5
+    }
+}

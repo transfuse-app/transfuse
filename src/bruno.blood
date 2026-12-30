@@ -1,0 +1,283 @@
+/// Reads a Bruno collection from its folder, or from the one YAML file Bruno exports.
+namespace transfuse
+
+/// `root` has the requests, in the shape of Bruno's YAML files.
+pub struct Bruno { name: str, root: std.json.Value, envs: Vec<BrunoEnv>, broken: Vec<str> }
+
+priv struct BrunoEnv { name: str, from_: Vec<str>, vars: Vec<Pair> }
+
+/// What a request gets from the collection and folders it is in.
+priv struct Level { path: str = "", auth: std.json.Value = .Null, headers: Vec<Pair> = [], known: Map<str, str> = Map.new<str, str>() }
+
+/// `path` is the collection's `opencollection.yml` or `bruno.json`, and `text` is what it holds.
+pub fn read_bruno(path: str, text: str) -> Option<Bruno> needs { std.sys.Fs } {
+    // Windows gives a path with backslashes.
+    let kind = std.path.host_flavor()
+    let dir: str = std.path.parent_in(kind, path) ?? "."
+    let old = (std.path.file_name_in(kind, path) ?? "") == "bruno.json"
+    let out = Bruno { name: "", root: .Null, envs: [], broken: [] }
+    let base = "{}"
+    if old {
+        let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(text), 200)
+        out.name = text_of(read ?? .Null, "name")
+        let own = read_text(std.path.join(dir, "collection.bru"))
+        if own is .Some(own) {
+            if bru_folder(own) is .Some(json) { base = json } else { out.broken.push("collection.bru") }
+        }
+    } else {
+        let root = read_yaml(text)?
+        if root.get_view("opencollection") is .None { return .None }
+        out.name = text_of(member(root, "info"), "name")
+        for e in list_of(member(root, "config"), "environments") { out.envs.push(env_of(e)) }
+        if !list_of(root, "items").is_empty() {
+            out.root = root
+            return .Some(out)
+        }
+        base = root.encode()
+    }
+    let all = gather(dir, "", if old { ".bru" } else { ".yml" }, base, 0, mut out.broken)
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(all), 200)
+    out.root = read?
+    let folder = std.path.join(dir, "environments")
+    let files: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    for e in files ?? [] {
+        if !e.name.ends_with(if old { ".bru" } else { ".yml" }) { continue }
+        let text = read_text(std.path.join(folder, e.name))
+        let json = if old { bru_env(text ?? "{", e.name[0..e.name.len() - 4]) } else { yaml_text(text ?? "&") }
+        let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(json ?? ""), 200)
+        if read is .Some(env) { out.envs.push(env_of(env)) } else { out.broken.push("environments/${e.name}") }
+    }
+    .Some(out)
+}
+
+priv fn yaml_text(text: str) -> Option<str> { .Some(read_yaml(text)?.encode()) }
+
+/// A folder and everything in it as JSON. `node` is what the folder's own file says.
+priv fn gather(dir: str, at: str, ext: str, node: str, deep: u64, mut broken: Vec<str>) -> str needs { std.sys.Fs } {
+    let out = "{\"node\":$node,\"dir\":${json_text(std.path.file_name(at) ?? "")},\"items\":["
+    let first = true
+    let files: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    if files is .None { broken.push(at.clone()) }
+    for e in files ?? [] {
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        let path = std.path.join(dir, e.name)
+        let below = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+        let json: Option<str> = .None
+        if e.kind == .Dir {
+            if (deep == 0 && e.name == "environments") || deep >= 30 { continue }
+            let own = read_text(std.path.join(path, "folder$ext"))
+            let node = "{}"
+            if own is .Some(own) {
+                if (if ext == ".bru" { bru_folder(own) } else { yaml_text(own) }) is .Some(got) { node = got } else { broken.push("$below/folder$ext") }
+            }
+            json = .Some(gather(path, below, ext, node, deep + 1, mut broken))
+        } else {
+            if !e.name.ends_with(ext) || e.name == "folder$ext" || (deep == 0 && (e.name == "collection.bru" || e.name == "opencollection.yml")) { continue }
+            let text = read_text(path)
+            if text is .Some(text) { json = if ext == ".bru" { bru_request(text) } else { yaml_text(text) } }
+            if json is .None { broken.push(below) }
+        }
+        if json is .Some(json) {
+            if !first { out.push(",") }
+            first = false
+            out.push(json)
+        }
+    }
+    out.push("]}")
+    out
+}
+
+priv fn env_of(e: std.json.Value) -> BrunoEnv {
+    let from_: Vec<str> = []
+    let one = text_of(e, "extends")
+    if !one.is_empty() { from_.push(one) }
+    for v in list_of(e, "extends") { if v.as_str() is .Some(name) { from_.push(name) } }
+    BrunoEnv { name: text_of(e, "name"), from_, vars: pairs_from(e, "variables") }
+}
+
+priv fn pairs_from(at: std.json.Value, key: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for v in list_of(at, key) {
+        // A value with a type is kept as `{type, data}`.
+        let value = if member(v, "value").is_object() { text_of(member(v, "value"), "data") } else { text_of(v, "value") }
+        out.push(Pair { name: text_of(v, "name"), value, off: off(v) })
+    }
+    out
+}
+
+/// Turns the collection into requests. `taken` has the folders that are there already.
+pub fn import_bruno(b: Bruno, taken: Vec<str>) -> Imported {
+    let out = Imported { roots: taken.clone() }
+    let known = Map.new<str, str>()
+    for i in 0..b.envs.len() {
+        let vars = with_parents(b, i, 0)
+        add_vars(vars, mut known)
+        out.envs.push(Env { name: b.envs[i].name.clone(), vars })
+    }
+    for path in b.broken { note(mut out, path, "this file couldn't be read") }
+    let node = node_of(b.root)
+    let level = inner(Level { known }, member(node, "request"), add_root(b.name, mut out), true, mut out)
+    walk_bruno(b.root, level, mut out)
+    out
+}
+
+/// An environment's values after the ones of the environments it extends.
+priv fn with_parents(b: Bruno, i: u64, deep: u64) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    if deep > 10 { return out }
+    for name in b.envs[i].from_ {
+        for k in 0..b.envs.len() {
+            if b.envs[k].name == name && k != i { for p in with_parents(b, k, deep + 1) { out.push(p.clone()) } }
+        }
+    }
+    let kept: Vec<Pair> = []
+    for p in out {
+        let own = false
+        for q in b.envs[i].vars { if !q.off && q.name == p.name { own = true } }
+        if !own { kept.push(p.clone()) }
+    }
+    for p in b.envs[i].vars { kept.push(p.clone()) }
+    kept
+}
+
+/// A folder that was read from disk has its own file one level down.
+priv fn node_of(item: std.json.Value) -> std.json.Value {
+    if item.get_view("node") is .Some(n) { n.to_owned() } else { item.clone() }
+}
+
+priv fn inner(around: Level, own: std.json.Value, path: str, folder: bool, mut out: Imported) -> Level {
+    let l = Level { path: path.clone(), auth: around.auth.clone(), headers: around.headers.clone(), known: around.known.clone() }
+    let auth = member(own, "auth")
+    if auth.is_object() { l.auth = auth }
+    l.headers = merged(l.headers, pairs_from(own, "headers"))
+    let vars = pairs_from(own, "variables")
+    add_vars(vars, mut l.known)
+    // A request's own values are filled in, and a folder keeps its own.
+    if folder && !vars.is_empty() { out.vars.push((path.clone(), vars)) }
+    if !list_of(own, "scripts").is_empty() { note(mut out, path, "scripts were left out") }
+    l
+}
+
+/// A header closer to the request wins.
+priv fn merged(far: Vec<Pair>, near: Vec<Pair>) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for f in far {
+        let kept = !f.off
+        for n in near { if !n.off && same_name(n.name, f.name) { kept = false } }
+        if kept { out.push(f.clone()) }
+    }
+    for n in near { out.push(n.clone()) }
+    out
+}
+
+priv fn walk_bruno(at: std.json.Value, around: Level, mut out: Imported) {
+    for item in list_of(at, "items") {
+        let node = node_of(item)
+        let info = member(node, "info")
+        let kind = text_of(info, "type")
+        let name = text_of(info, "name").trim().clone()
+        if name.is_empty() { name = text_of(item, "dir") }
+        if item.get_view("items") is .Some(_) || kind == "folder" {
+            walk_bruno(item, inner(around, member(node, "request"), below(around.path, name), true, mut out), mut out)
+            continue
+        }
+        let path = free_in(out, around.path, name)
+        match kind {
+            "http" | "graphql" => {
+                let runtime = member(node, "runtime")
+                let ask = member(node, kind)
+                let own = inner(around, runtime, path, false, mut out)
+                let vars = Map.new<str, str>()
+                add_vars(pairs_from(runtime, "variables"), mut vars)
+                own.headers = merged(own.headers, pairs_from(ask, "headers"))
+                let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(as_postman(ask, own)), 200)
+                let .Some(r) = read else { note(mut out, path, "this request couldn't be read"); continue }
+                let made = request_of(r, path, .Null, vars, mut out)
+                for v in list_of(ask, "params") {
+                    let part = ":${text_of(v, "name")}"
+                    if text_of(v, "type") == "path" && part.len() > 1 && made.url.contains(part) { note(mut out, path, "$part in the address wasn't filled in") }
+                }
+                keep(mut out, made, path, around.known)
+            }
+            "grpc" | "ws" | "websocket" => note(mut out, path, "this kind of request isn't supported")
+            _ => {}
+        }
+    }
+}
+
+/// The same request the way Postman writes it, for `request_of`.
+priv fn as_postman(ask: std.json.Value, own: Level) -> str {
+    let method = text_of(ask, "method")
+    for m in METHODS { if same_name(m, method) { method = m.clone() } }
+    let auth = member(ask, "auth")
+    if auth.as_str() is .Some(_) { auth = own.auth.clone() }
+    let kind = text_of(auth, "type")
+    let sign = "{\"type\":\"noauth\"}"
+    if !kind.is_empty() {
+        let set = "{\"in\":${json_text(text_of(auth, "placement"))}"
+        for key in ["token", "username", "password", "domain", "key", "value", "scope", "region", "service", "sessionToken"] {
+            let value = text_of(auth, key)
+            if value.is_empty() { value = text_of(member(auth, "resourceOwner"), key) }
+            set.push(",\"$key\":${json_text(value)}")
+        }
+        let client = member(auth, "credentials")
+        let token = member(member(auth, "tokenConfig"), "placement")
+        // The name in Postman, in a .bru file and in YAML.
+        for (name, old, new) in [
+            ("accessKey", "accessKeyId", ""), ("secretKey", "secretAccessKey", ""), ("accessTokenUrl", "access_token_url", text_of(auth, "accessTokenUrl"))
+            ("authUrl", "authorization_url", text_of(auth, "authorizationUrl")), ("redirect_uri", "callback_url", text_of(auth, "callbackUrl"))
+            ("clientId", "client_id", text_of(client, "clientId")), ("clientSecret", "client_secret", text_of(client, "clientSecret"))
+            ("client_authentication", "credentials_placement", text_of(client, "placement")), ("headerPrefix", "token_header_prefix", text_of(token, "header"))
+            ("addTokenTo", "", if text_of(auth, "token_placement") == "url" || token.get_view("query") is .Some(_) { "queryParams" } else { "" })
+            ("grant_type", "grant_type", text_of(auth, "flow").replace("resource_owner_password_credentials", "password"))
+        ] {
+            let value = text_of(auth, old)
+            set.push(",${json_text(name)}:${json_text(if value.is_empty() { new } else { value })}")
+        }
+        let extra: Vec<Pair> = []
+        for list in ["authorizationRequest", "accessTokenRequest"] { for p in pairs_from(member(auth, "additionalParameters"), list) { extra.push(p.clone()) } }
+        set.push(",\"tokenRequestParams\":${postman_pairs(extra)}")
+        sign = "{\"type\":${json_text(kind)},${json_text(kind)}:$set}}"
+    }
+    let headers = own.headers.clone()
+    let body = member(ask, "body")
+    let mode = text_of(body, "type")
+    let sent = match mode {
+        "" => if body.get_view("query") is .Some(_) { "{\"mode\":\"graphql\",\"graphql\":${body.encode()}}" } else { "null" }
+        "form-urlencoded" => "{\"mode\":\"urlencoded\",\"urlencoded\":${postman_pairs(pairs_from(body, "data"))}}"
+        "multipart-form" => {
+            let rows: Vec<str> = []
+            for v in list_of(body, "data") {
+                let files = list_of(v, "value")
+                let text = text_of(v, "value")
+                if !files.is_empty() && text.is_empty() { text = files[0].as_str() ?? "" }
+                rows.push("{\"key\":${json_text(text_of(v, "name"))},\"type\":${json_text(text_of(v, "type"))},\"value\":${json_text(text)},\"src\":${json_text(text)},\"disabled\":${off(v)}}")
+            }
+            "{\"mode\":\"formdata\",\"formdata\":[${std.text.join(rows, ",")}]}"
+        }
+        "file" => "{\"mode\":\"file\"}"
+        _ => {
+            if mode == "sparql" { headers = merged([Pair { name: "Content-Type", value: "application/sparql-query" }], headers) }
+            "{\"mode\":\"raw\",\"raw\":${json_text(text_of(body, "data"))},\"options\":{\"raw\":{\"language\":${json_text(mode)}}}}"
+        }
+    }
+    let parts: Vec<Pair> = []
+    let unused: Vec<Pair> = []
+    for v in list_of(ask, "params") {
+        if text_of(v, "type") == "query" && off(v) { unused.push(Pair { name: text_of(v, "name"), value: text_of(v, "value"), off: true }) }
+        if text_of(v, "type") != "path" { continue }
+        // These two would end the path.
+        parts.push(Pair { name: text_of(v, "name"), value: text_of(v, "value").replace("#", "%23").replace("?", "%3F") })
+    }
+    "{\"method\":${json_text(method)},\"url\":{\"raw\":${json_text(text_of(ask, "url"))},\"variable\":${postman_pairs(parts)},\"query\":${postman_pairs(unused)}},\"header\":${postman_pairs(headers)},\"auth\":$sign,\"body\":$sent}"
+}
+
+priv fn postman_pairs(pairs: Vec<Pair>) -> str {
+    let out = "["
+    for p in pairs {
+        if out.len() > 1 { out.push(",") }
+        out.push("{\"key\":${json_text(p.name)},\"value\":${json_text(p.value)},\"disabled\":${p.off}}")
+    }
+    out.push("]")
+    out
+}

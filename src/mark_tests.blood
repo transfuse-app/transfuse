@@ -1,0 +1,55 @@
+namespace transfuse
+
+/// What Windows PowerShell writes with `-Encoding UTF8`.
+fn put_marked(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = [0xEF, 0xBB, 0xBF]
+    for b in std.bytes.of_str(text) { bytes.push(b) }
+    std.sys.Fs.write(path, bytes)?
+}
+
+test "files with a UTF-8 mark in front are read like others" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/box")?
+        put_marked("/box/Post.http", "POST {{a}}/x\r\n\r\n{}")?
+        put_marked("/box/.environment", "Local\r\n")?
+        put_marked("/box/Local.env", "a=1\r\nb=2\r\n")?
+        put_marked("/box/variables.env", "g=1\r\n")?
+        put_marked("/box/empty.txt", "")?
+        assert read_text("/box/empty.txt") == .Some("") && read_text("/box/none.txt") is .None
+        let all = load("/box")?
+        assert all[0].request == Request { method: "POST", url: "{{a}}/x", body: "{}" }
+        assert chosen_env("/box") == "Local"
+        assert filled("/box", "Post", "Local", Request { url: "{{a}}{{b}}{{g}}" }).0.url == "121"
+        // The first name in the file is known, so it isn't added again.
+        let _ = keep_import("/box", Imported { globals: [Pair { name: "g", value: "1" }] }, mut all)
+        assert std.sys.Fs.read_text("/box/variables.env")? == "\u{FEFF}g=1\r\n"
+    }
+}
+
+test "imports with a UTF-8 mark in front" {
+    let dump: Vec<u8> = [0xEF, 0xBB, 0xBF]
+    assert read_backup(dump) is .None
+    for b in std.bytes.of_str("{\"info\": {\"name\": \"P\"}, \"item\": [{\"name\": \"x\", \"request\": \"a.test\"}]}") { dump.push(b) }
+    let .Some(b) = read_backup(dump) else { assert false; return }
+    assert b.collections.len() == 1
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/b/environments")?
+        std.sys.Fs.make_dir_all("/b/Sub")?
+        put_marked("/b/bruno.json", "{\"name\": \"B\"}")?
+        put_marked("/b/collection.bru", "headers {\n  X-All: 1\n}\n")?
+        put_marked("/b/environments/Local.bru", "vars {\n  host: h.test\n}\n")?
+        put_marked("/b/Sub/folder.bru", "meta {\n  name: People\n}\n")?
+        put_marked("/b/Sub/get.bru", "meta {\n  name: Get\n}\n\nget {\n  url: {{host}}\n}\n")?
+        let .Some(b) = read_bruno("/b/bruno.json", read_text("/b/bruno.json") ?? "") else { assert false; return }
+        assert b.name == "B" && b.broken.is_empty() && pairs_text(b.envs[0].vars) == "host=h.test\n"
+        let got = import_bruno(b, [])
+        assert got.list.len() == 1 && got.list[0].name == "B/People/Get"
+        assert got.list[0].request == Request { url: "{{host}}", headers: "X-All: 1" }
+
+        std.sys.Fs.make_dir_all("/y")?
+        put_marked("/y/opencollection.yml", "opencollection: 1.0.0\ninfo:\n  name: Y\n")?
+        put_marked("/y/ask.yml", "info:\n  name: Ask\n  type: http\nhttp:\n  method: get\n  url: a.test\n")?
+        let .Some(b) = read_bruno("/y/opencollection.yml", read_text("/y/opencollection.yml") ?? "") else { assert false; return }
+        assert b.broken.is_empty() && import_bruno(b, []).list[0].name == "Y/Ask"
+    }
+}

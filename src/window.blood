@@ -1,0 +1,17 @@
+/// What Blood's ui package doesn't do for a Mac window. Only `light` and `console` do something on Windows, and nothing does on Linux.
+namespace transfuse.app
+
+extern service MacWindow {
+    /// What a double-click on the top of a window does.
+    fn zoom() = "transfuse_window_zoom"
+    /// Adds Settings to the menu bar, and starts to look for double-clicks.
+    fn start() = "transfuse_window_start"
+    /// Whether there was a double-click since the last time, where, and how wide the window is.
+    fn doubled(mut x: f32, mut y: f32, mut w: f32) -> bool = "transfuse_window_doubled"
+    /// Whether Settings was picked there since the last time.
+    fn settings() -> bool = "transfuse_window_settings"
+    /// Whether the system is set to light.
+    fn light() -> bool = "transfuse_window_light"
+    /// Lets `transfuse run` write to the terminal it was started in.
+    fn console() = "transfuse_window_console"
+}

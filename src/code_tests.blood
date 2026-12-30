@@ -1,0 +1,68 @@
+namespace transfuse
+
+priv const CMD: ui.Mods = ui.Mods { cmd: true, shift: false, opt: false, ctrl: false }
+
+fn key(mut c: Code, k: ui.KeyIn) { c.act(.Key { key: k, mods: ui.Mods {} }, Pane {}) }
+fn typed(mut c: Code, s: str) { c.act(.Insert { text: s.clone() }, Pane {}) }
+
+test "typing, erasing and undoing" {
+    let c = Code.of("", "", true)
+    typed(mut c, "a")
+    typed(mut c, "é")
+    key(mut c, .Enter)
+    key(mut c, .Tab)
+    typed(mut c, "b")
+    key(mut c, .Enter)
+    typed(mut c, "c")
+    assert c.text == "aé\n  b\n  c"
+    assert c.starts.len() == 3
+    assert c.row_of(c.caret) == 2 && c.col_of(c.caret) == 3
+    key(mut c, .Backspace)
+    key(mut c, .Up)
+    key(mut c, .Up)
+    key(mut c, .Backspace)
+    assert c.text == "a\n  b\n  "
+    let full = c.text.clone()
+    for _ in 0..20u64 { c.act(.Key { key: .Char { ch: 'z' }, mods: CMD }, Pane {}) }
+    assert c.text == ""
+    for _ in 0..20u64 { c.act(.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true, shift: true } }, Pane {}) }
+    assert c.text == full
+}
+
+test "the pointer finds the character, also after wide ones" {
+    let c = Code.of("ab\n日本x", "", true)
+    assert c.at(0.0, 1.4) == 1
+    assert c.at(0.0, 99.0) == 2
+    assert c.at(1.0, 2.0) == 6
+    assert c.at(1.0, 4.0) == 9
+    assert c.at(9.0, 0.0) == c.text.len()
+    assert c.at(-1.0, 5.0) == 0
+    c.act(.Press { row: 0.0, col: 1.0, clicks: 2, extend: false }, Pane {})
+    assert c.selected() == "ab"
+    c.act(.Press { row: 1.0, col: 1.0, clicks: 3, extend: false }, Pane {})
+    assert c.selected() == "日本x"
+}
+
+test "a reply can be selected but not changed" {
+    let c = Code.of("one\ntwo", "", false)
+    c.act(.Key { key: .Char { ch: 'a' }, mods: CMD }, Pane {})
+    typed(mut c, "x")
+    key(mut c, .Backspace)
+    key(mut c, .Enter)
+    assert c.text == "one\ntwo" && c.selected() == "one\ntwo"
+}
+
+test "scrolling stops at the edges and follows the caret" {
+    let long = ""
+    for i in 0..100u64 { long.push("line $i\n") }
+    let c = Code.of(long, "", true)
+    let p = Pane { w: 300.0, h: 180.0 }
+    c.act(.Wheel { dx: 0.0, dy: -50.0 }, p)
+    assert c.top == 0.0
+    c.act(.Wheel { dx: 500.0, dy: 99999.0 }, p)
+    assert c.top == 101.0 * LINE_H + 12.0 - 180.0 && c.left == 0.0
+    c.act(.Key { key: .Home, mods: CMD }, p)
+    assert c.top == 0.0 && c.caret == 0
+    c.act(.Key { key: .End, mods: CMD }, p)
+    assert c.top == 101.0 * LINE_H + 12.0 - 180.0
+}

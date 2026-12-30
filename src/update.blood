@@ -1,0 +1,79 @@
+/// Looks for a new version once a day. The server learns how many apps ask and how many requests they sent.
+/// It gets no name, no number for this computer, and nothing about what the requests were. See updates/worker.js.
+namespace transfuse
+
+pub const VERSION: str = "0.15.0"
+pub const UPDATE_URL: str = "https://transfuseapp.com/latest"
+pub const RELEASES: str = "https://github.com/s-kris/transfuse/releases/latest"
+/// `off`, `seen` once the app has told the user about the check, or the day of the last check.
+priv const LOOKED: str = ".updates"
+/// One dot for each request since the last check. There is no such file before the user was told, or with the check off.
+priv const SENT: str = ".sent"
+
+pub fn look_state(folder: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(std.path.join(folder, LOOKED))
+    (read ?? "").trim().clone()
+}
+
+pub fn keep_look(folder: str, state: str) needs { std.sys.Fs } {
+    let _ = try replace_file(std.path.join(folder, LOOKED), "$state\n")
+}
+
+/// Counts one request. Only how many there were is kept. The window and the MCP server can do this at the same time.
+pub fn count_sent(folder: str) needs { std.sys.Fs } {
+    let path = std.path.join(folder, SENT)
+    if sent_count(folder) is .None { return }
+    let fd: Option<std.os.Fd> = try std.sys.Fs.open(path, .Append)
+    let .Some(fd) = move fd else { return }
+    let _: Option<()> = try std.sys.Fs.write_all(fd, b".")
+    let _: Option<()> = try std.sys.Fs.close(move fd)
+}
+
+/// How many requests there were since the last check, or nothing if they aren't counted.
+pub fn sent_count(folder: str) -> Option<u64> needs { std.sys.Fs } {
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(std.path.join(folder, SENT))
+    if read is .Some(b) { .Some(b.len()) } else { .None }
+}
+
+/// Starts counting, leaves out the `n` that were reported, or stops.
+pub fn keep_sent(folder: str, on: bool, n: u64) needs { std.sys.Fs } {
+    let path = std.path.join(folder, SENT)
+    if !on { let _ = try std.sys.Fs.remove(path); return }
+    let now = sent_count(folder) ?? 0
+    let _ = try replace_file(path, std.text.repeat(".", now - std.num.min(n, now)))
+}
+
+/// What to ask on a day, or nothing. The app says itself whether it is its first check of the week and of
+/// the four weeks, so the server can count apps without having to know them apart.
+pub fn look_query(state: str, today: i64) -> Option<str> {
+    if state == "off" || state.is_empty() { return .None }
+    let read: Option<i64> = try std.num.parse_i64(state)
+    let last = read ?? -1
+    if last == today { return .None }
+    // Day 0 was a Thursday, and weeks start on Monday.
+    let first = if last < 0 || (last + 3) / 28 != (today + 3) / 28 { "month" } else if (last + 3) / 7 != (today + 3) / 7 { "week" } else { "day" }
+    let system = match std.os.target() { .MacOs => "mac", .Windows => "windows", _ => "linux" }
+    .Some("?version=$VERSION&system=$system&first=$first")
+}
+
+/// The version in the reply, if it is newer than this one. Anything else is ignored.
+pub fn newer(reply: str) -> Option<str> {
+    let text = reply.trim()
+    let (Some(new), Some(own)) = (version_parts(text), version_parts(VERSION)) else { return .None }
+    for i in 0..3 { if new[i] != own[i] { return if new[i] > own[i] { .Some(text.clone()) } else { .None } } }
+    .None
+}
+
+/// Whether a reply is a version at all.
+pub fn is_version(text: str) -> bool { version_parts(text.trim()) is .Some(_) }
+
+priv fn version_parts(text: str) -> Option<Vec<u64>> {
+    if text.len() > 20 { return .None }
+    let out: Vec<u64> = []
+    for part in text.split(".") {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        let .Some(n) = n else { return .None }
+        out.push(n)
+    }
+    if out.len() == 3 { .Some(out) } else { .None }
+}

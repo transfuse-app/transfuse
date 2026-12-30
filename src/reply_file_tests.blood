@@ -1,0 +1,24 @@
+namespace transfuse
+
+test "a reply gets a name from its address and its type" {
+    let json = "application/json; charset=utf-8"
+    assert reply_name("https://a.test/users/list?x=/b.png#c", json) == "list.json"
+    assert reply_name("a.test/logo.png", json) == "logo.png" && reply_name("a.test/v1.2", json) == "v1.2.json"
+    assert reply_name("https://a.test", "image/PNG") == "reply.png" && reply_name("https://a.test/", "") == "reply.bin"
+    assert reply_name("a.test/x/", "application/problem+json") == "x.json" && reply_name("a.test/x", "text/plain") == "x.txt"
+    // Nothing in an address can lead to another folder or become a device.
+    assert reply_name("a.test/..%2F..%2Fetc%2Fpass%20wd", json) == "etc pass wd.json" || !reply_name("a.test/..%2F..%2Fetc", json).contains("/")
+    assert !reply_name("a.test/%22%24(x)%0A'", json).contains("\n") && !reply_name("a.test/..%5C..%5Cx", json).contains("\\")
+}
+
+test "a name can't become part of the script for Windows" {
+    let script = windows_save("Save the reply", "a'; calc; '.json")
+    assert script.contains("Forms.SaveFileDialog") && script.contains("'Save the reply'") && script.contains("'All files|*.*'") && script.contains("FromBase64String('YSc7IGNhbGM7ICcuanNvbg==')")
+    assert !script.contains("calc") && script.ends_with("if ($$d.ShowDialog($$top) -eq 'OK') { $$d.FileName }")
+}
+
+fn bytes_of(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str(text))
+    std.bytes.Bytes.into_vec(move out)
+}

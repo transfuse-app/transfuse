@@ -1,0 +1,45 @@
+namespace transfuse
+
+test "a request survives being saved" {
+    let r = Request { method: "POST", url: "https://a.test/x?q=1", headers: "Accept: */*\nX-Id: 7", body: "{\n\n  \"a\": 1\n}\n" }
+    assert Request.from_file(r.to_file()) == r
+    let bare = Request { url: "a.test" }
+    assert Request.from_file(bare.to_file()) == bare
+    let old = Request.from_file("DELETE  https://a.test/é\r\nA: b\r\n\r\nhi")
+    assert old.method == "DELETE" && old.url == "https://a.test/é" && old.headers == "A: b" && old.body == "hi"
+    assert Request.from_file("https://a.test").method == "GET"
+    assert Request.from_file("") == Request {}
+}
+
+test "an address without a scheme gets one" {
+    assert Request { url: " a.test/x y " }.address() == "https://a.test/x%20y"
+    assert Request { url: "localhost:3000/x" }.address() == "http://localhost:3000/x"
+    assert Request { url: "[::1]:80" }.address() == "http://[::1]:80"
+    assert Request { url: "localhost.evil.test" }.address() == "https://localhost.evil.test"
+    assert Request { url: "http://a.test" }.address() == "http://a.test"
+}
+
+test "headers are cleaned up and a body gets a type" {
+    let r = Request { headers: "A:b\n# Off: 1\nnonsense\nEmpty:\n", body: "[1]" }
+    assert r.header_lines() == "A: b\nEmpty;\nContent-Type: application/json\nExpect:\n"
+    let own = Request { headers: "content-TYPE: x/y", body: "[1]" }
+    assert own.header_lines() == "content-TYPE: x/y\nExpect:\n"
+}
+
+test "names are safe as file names" {
+    assert Request { url: "https://api.github.com/users/ada?x=1" }.title() == "api.github.com users ada"
+    assert file_name("../a/b:c") == "a b c"
+    assert file_name("..") == ""
+    assert file_name("Is it <up>? *") == "Is it  up"
+    assert file_name("Con") == "Con request"
+}
+
+test "a JSON reply is laid out without changing its numbers" {
+    let raw = r#"{"b":12345678901234567890123,"a":1.50,"e":[],"d":1,"d":2}"#
+    let r = Reply { status: 200, head: "HTTP/2 200\r\nContent-Type: application/json\r\n", body: std.bytes.of_str(raw) }
+    let .Some((text, lang)) = r.readable() else { assert false; return }
+    assert lang == "json"
+    assert text == "{\n  \"b\": 12345678901234567890123,\n  \"a\": 1.50,\n  \"e\": [],\n  \"d\": 1,\n  \"d\": 2\n}"
+    assert Reply { body: [137u8, 80, 0, 1] }.readable() is .None
+    assert Reply { body: std.bytes.of_str("[oops") }.readable() is .Some(("[oops", ""))
+}

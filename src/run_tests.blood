@@ -1,0 +1,239 @@
+/// Runs of a folder. This needs `tests/server.py` and `TRANSFUSE_LIVE=1`.
+namespace transfuse.app
+
+test "a real run sends every request in its folder in order" {
+    provide { std.sys.Host, transfuse.Keys } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let dir = std.path.join(std.sys.Env.var("RUNNER_TEMP") ?? std.sys.Env.var("TMPDIR") ?? "/tmp", "transfuse-run")
+        for (name, path) in [("R/1", "/users"), ("R/2", "/teapot"), ("R/S/3", "/x"), ("4", "/no")] { transfuse.save(dir, name, transfuse.Request { url: "127.0.0.1:8765$path" })? }
+        let s = App.start(dir)
+        tell(mut s, .Run("R"))
+        tell(mut s, .StartRun)
+        let wire: Option<transfuse.Wire> = .None
+        defer if move wire is .Some(w) { transfuse.Wire.drop(move w) }
+        let sign: Option<transfuse.SignIn> = .None
+        defer if move sign is .Some(i) { transfuse.SignIn.drop(move i) }
+        let end = transfuse.now_ms() + 20_000
+        while s.run.on && transfuse.now_ms() < end { let _ = exchange(mut s, mut wire, mut sign); std.sys.Clock.sleep(std.time.millis(1)) }
+        let got: Vec<i64> = []
+        for p in s.run.steps { got.push(p.status) }
+        assert got == [200, 418, 200] && s.run.steps[2].name == "R/S/3"
+        // Once for each row of a file, with a value of the first reply in the second request.
+        transfuse.save(dir, "R/1", transfuse.Request { url: "127.0.0.1:8765/users", headers: "# @set who = users[5].id\n# @set me = users[1].name" })?
+        transfuse.save(dir, "R/2", transfuse.Request { url: "127.0.0.1:8765/{{path}}", headers: "X-Me: {{me}}" })?
+        let data = std.path.join(dir, "rows.csv")
+        transfuse.replace_file(data, "path\nx\nteapot\n\"a,b\"\n")?
+        s = App.start(dir)
+        tell(mut s, .Run("R"))
+        s.wants = .Some(.Data)
+        s.picked(data)
+        tell(mut s, .StartRun)
+        let end = transfuse.now_ms() + 20_000
+        while s.run.on && transfuse.now_ms() < end { let _ = exchange(mut s, mut wire, mut sign); std.sys.Clock.sleep(std.time.millis(1)) }
+        assert s.run.sent == 9 && s.run.bad == 4 && s.run.log.text.contains("\nRow 2: 2 of 3 failed\n    200  GET  R/1  {{who}} wasn't saved.") && s.run.log.text.contains("\n    418  GET  R/2\nRow 3: ")
+        std.sys.Fs.remove(data)?
+        for name in ["R/1", "R/2", "R/S/3", "4"] { std.sys.Fs.remove(transfuse.path_of(dir, name))? }
+    }
+}
+
+/// Sends what is waiting in the outbox and waits for the reply.
+priv fn finish(mut s: App) needs { transfuse.Keys, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let wire: Option<transfuse.Wire> = .None
+    defer if move wire is .Some(w) { transfuse.Wire.drop(move w) }
+    let sign: Option<transfuse.SignIn> = .None
+    defer if move sign is .Some(i) { transfuse.SignIn.drop(move i) }
+    let end = transfuse.now_ms() + 20_000
+    while (s.sending || s.run.on) && transfuse.now_ms() < end { let _ = exchange(mut s, mut wire, mut sign); std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+priv fn box(name: str) -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("RUNNER_TEMP") ?? std.sys.Env.var("TMPDIR") ?? "/tmp", name) }
+
+priv fn send_to(mut s: App, url: str) -> i64 needs { transfuse.Keys, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    tell(mut s, .Url(url.clone()))
+    tell(mut s, .Send)
+    finish(mut s)
+    if s.result is .Some(r) { r.status } else { -1 }
+}
+
+/// Removes what a test made in its own folder.
+priv fn clean(dir: str) needs { std.sys.Fs } {
+    let all: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in all ?? [] {
+        if e.kind == .Dir { clean(std.path.join(dir, e.name)) } else { let _ = try std.sys.Fs.remove(std.path.join(dir, e.name)) }
+    }
+    let _ = try std.sys.Fs.remove(dir)
+}
+
+test "real cookies are kept and sent back, also in a run, but not by AI tools" {
+    provide { std.sys.Host, transfuse.Keys } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let dir = box("transfuse-cookies")
+        clean(dir)
+        for (name, path) in [("R/1", "/login"), ("R/2", "/account")] { transfuse.save(dir, name, transfuse.Request { url: "127.0.0.1:8765$path" })? }
+        let s = App.start(dir)
+        assert send_to(mut s, "127.0.0.1:8765/account") == 401
+        tell(mut s, .Run("R"))
+        tell(mut s, .StartRun)
+        finish(mut s)
+        assert s.run.steps[0].status == 200 && s.run.steps[1].status == 200 && s.cookies == .Some(1)
+        assert send_to(mut s, "127.0.0.1:8765/account") == 200 && send_to(mut s, "localhost:8765/account") == 401
+        // Another start of the app still has them, and an AI tool doesn't.
+        assert App.start(dir).cookies == .Some(1)
+        let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"send_saved_request\",\"arguments\":{\"name\":\"R/2\"}}}"
+        assert transfuse.respond(ask, dir, mut transfuse.Carry {}) is .Some(text) && text.contains("Status 401") && !text.contains("c1")
+        assert transfuse.respond(ask.replace("R/2", "R/1"), dir, mut transfuse.Carry {}) is .Some(text) && text.contains("Status 200") && !text.contains("c1") && text.contains("Set-Cookie: (hidden)")
+        // Cleared while a request is on its way, which has the old ones and writes them when it ends.
+        tell(mut s, .Send)
+        let wire: Option<transfuse.Wire> = .None
+        defer if move wire is .Some(w) { transfuse.Wire.drop(move w) }
+        let sign: Option<transfuse.SignIn> = .None
+        defer if move sign is .Some(i) { transfuse.SignIn.drop(move i) }
+        let _ = exchange(mut s, mut wire, mut sign)
+        tell(mut s, .KeepCookies(false))
+        let end = transfuse.now_ms() + 20_000
+        while s.sending && transfuse.now_ms() < end { let _ = exchange(mut s, mut wire, mut sign); std.sys.Clock.sleep(std.time.millis(1)) }
+        let _ = exchange(mut s, mut wire, mut sign)
+        assert s.cookies is .None && transfuse.cookies_in(dir) is .None
+        assert send_to(mut s, "127.0.0.1:8765/login") == 200 && send_to(mut s, "127.0.0.1:8765/account") == 401
+        tell(mut s, .KeepCookies(true))
+        assert send_to(mut s, "127.0.0.1:8765/login") == 200 && send_to(mut s, "127.0.0.1:8765/account") == 200
+        clean(dir)
+    }
+}
+
+test "a real reply that isn't text is saved byte for byte" {
+    provide { std.sys.Host, transfuse.Keys } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let dir = box("transfuse-save")
+        let s = App.start(dir)
+        assert send_to(mut s, "127.0.0.1:8765/binary") == 200 && s.reply.text.starts_with("This reply isn't text.")
+        let path = std.path.join(dir, "out.png")
+        s.save_reply(s.replies, path)
+        let got = std.sys.Fs.read(path)?
+        assert got.len() == 256
+        for i in 0..256 { assert got[i].to_u64() == i }
+        clean(dir)
+    }
+}
+
+test "real requests, tokens and update checks go through the proxy" {
+    provide { std.sys.Host, transfuse.Keys } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let dir = box("transfuse-proxy")
+        clean(dir)
+        let s = App.start(dir)
+        tell(mut s, .Proxy("http://ann:p%20w@127.0.0.1:8765"))
+        s.headers = transfuse.Code.of("Authorization: OAuth2 grant=client_credentials token_url=http://sign.test/oauth/token client_id=me client_secret=s", "headers", true)
+        assert send_to(mut s, "http://api.test/one") == 200 && s.reply.text.contains("\"Bearer client_credentials-1\"")
+        s.headers = transfuse.Code.of("", "headers", true)
+        // The name of a server that only the proxy knows, over an encrypted connection. Nobody trusts its certificate.
+        assert send_to(mut s, "https://secret.test/two") == 0
+        assert s.result is .Some(r) && r.error.contains("certificate")
+        s.update_url = "http://updates.test/latest"
+        tell(mut s, .CheckNow)
+        let asked: Option<transfuse.Wire> = .None
+        defer if move asked is .Some(w) { transfuse.Wire.drop(move w) }
+        let end = transfuse.now_ms() + 20_000
+        while (s.check is .Asking) && transfuse.now_ms() < end { let _ = look(mut s, mut asked); std.sys.Clock.sleep(std.time.millis(1)) }
+        assert s.newer == "99.0.0"
+        // This computer is reached without it.
+        assert send_to(mut s, "127.0.0.1:8765/proxied") == 200
+        let got = s.reply.text
+        for host in ["PROXY sign.test", "PROXY api.test", "CONNECT secret.test:443", "PROXY updates.test"] { assert got.contains("\"$host Basic YW5uOnAgdw==\"") }
+        assert !got.contains("PROXY 127")
+        // One that is wrong stops everything, also for AI tools.
+        tell(mut s, .Proxy("127.0.0.1"))
+        assert send_to(mut s, "http://api.test/three") == 0 && s.result is .Some(r) && r.error.contains("Add its port")
+        let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"send_request\",\"arguments\":{\"url\":\"http://api.test/four\"}}}"
+        assert transfuse.respond(ask, dir, mut transfuse.Carry {}) is .Some(text) && text.contains("Not sent. The proxy")
+        tell(mut s, .Proxy("127.0.0.1:8765"))
+        assert transfuse.respond(ask, dir, mut transfuse.Carry {}) is .Some(text) && text.contains("Status 200") && text.contains("api.test")
+        clean(dir)
+    }
+}
+
+test "a real server that wants a client certificate gets it, and no other server does" {
+    provide { std.sys.Host, transfuse.Keys } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        // Curl gives a colon and a backslash a meaning of their own.
+        let dir = box(if transfuse.WINDOWS { "transfuse certs" } else { "transfuse: a\\b certs" })
+        clean(dir)
+        let s = App.start(dir)
+        // The other formats don't work on Windows.
+        let names: Vec<str> = if transfuse.WINDOWS { ["client.p12"] } else { ["client.p12", "client.pem", "client.key"] }
+        for name in names {
+            assert send_to(mut s, "127.0.0.1:8765/$name") == 200
+            s.save_reply(s.replies, std.path.join(dir, name))
+        }
+        let kinds: Vec<(str, str)> = if transfuse.WINDOWS { [("client.p12", "")] } else { [("client.p12", ""), ("client.pem", "client.key")] }
+        for (file, key) in kinds {
+            tell(mut s, .Cert { i: 0, cert: .Some(transfuse.Cert { host: "localhost:8767", file: std.path.join(dir, file), key: if key.is_empty() { "" } else { std.path.join(dir, key) }, pass: "p w" }) })
+            let get = transfuse.Request { url: "https://localhost:8767/" }
+            // Nobody trusts the server's own certificate, so this asks curl not to look.
+            let trust = "insecure\n"
+            let .Ok(plan) = transfuse.route_config(dir, get) else { assert false; return }
+            let .Ok(way) = transfuse.with_key(plan) else { assert false; return }
+            let r = transfuse.send_with(get, "$way$trust")?
+            assert r.status == 200 && std.text.from_utf8_lossy(r.body) == "{\"client\": \"ann\"}"
+            assert transfuse.send_with(get, trust)?.status == 0
+            let r = transfuse.send_with(transfuse.Request { url: "https://localhost:8767/away" }, "$way$trust")?
+            assert r.status == 302 && r.header("location") == "https://localhost:8766/there"
+            // Windows has it already, and still wants the right passphrase.
+            if transfuse.WINDOWS {
+                assert transfuse.with_key(plan) == .Ok(way)
+                tell(mut s, .Cert { i: 0, cert: .Some(transfuse.Cert { pass: "no", ..s.certs[0].clone() }) })
+                assert transfuse.route_config(dir, get) is .Ok(plan) && transfuse.with_key(plan) is .Err(why) && why.contains("passphrase")
+                tell(mut s, .Cert { i: 0, cert: .Some(transfuse.Cert { pass: "p w", ..s.certs[0].clone() }) })
+            }
+            assert transfuse.route_config(dir, transfuse.Request { url: "https://localhost:8766/" }) == .Ok("")
+            // The window uses the same settings. Here it stops at the server's certificate.
+            assert send_to(mut s, "https://localhost:8767/") == 0 && s.result is .Some(r) && r.error.contains("certificate")
+        }
+        std.sys.Fs.remove(std.path.join(dir, "client.p12"))?
+        s.certs[0].file = std.path.join(dir, "client.p12")
+        tell(mut s, .Cert { i: 0, cert: .Some(s.certs[0].clone()) })
+        assert send_to(mut s, "https://localhost:8767/") == 0 && s.result is .Some(r) && r.error.contains("is gone")
+        // The workflow looks whether Windows still has it after this.
+        tell(mut s, .Cert { i: 0, cert: .None })
+        assert s.forget && send_to(mut s, "127.0.0.1:8765/users") == 200 && !s.forget
+        clean(dir)
+    }
+}
+
+test "a real stream shows while it comes in, and stops when asked" {
+    provide { std.sys.Host, transfuse.Keys } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let dir = box("transfuse-stream")
+        clean(dir)
+        let s = App.start(dir)
+        s.headers = transfuse.Code.of("# @check body contains [DONE]", "headers", true)
+        assert send_to(mut s, "127.0.0.1:8765/events") == 200
+        assert s.reply.lang == "events" && s.live is .None && s.carry.passed() == "1 check passed"
+        assert s.reply.text.contains(" < {\"n\": 1}\n") && s.reply.text.ends_with(" < done [DONE]") && s.reply_head.text.contains("text/event-stream")
+        // Save keeps what the server sent.
+        assert s.raw is .Some(body) && std.text.from_utf8_lossy(body).starts_with(": hello\n")
+        assert send_to(mut s, "127.0.0.1:8765/events/broken") == 200 && s.result is .Some(r) && r.error.is_empty()
+        assert s.reply.text.contains("two\n") && s.carry.miss.len() == 1
+
+        tell(mut s, .Url("127.0.0.1:8765/events/forever"))
+        tell(mut s, .Send)
+        let wire: Option<transfuse.Wire> = .None
+        defer if move wire is .Some(w) { transfuse.Wire.drop(move w) }
+        let sign: Option<transfuse.SignIn> = .None
+        defer if move sign is .Some(i) { transfuse.SignIn.drop(move i) }
+        let end = transfuse.now_ms() + 10_000
+        while transfuse.now_ms() < end && !(s.live is .Some(e) && e.count == 2) { let _ = exchange(mut s, mut wire, mut sign); std.sys.Clock.sleep(std.time.millis(1)) }
+        assert s.sending && s.live is .Some(_) && s.reply.text.contains("{\"n\": 1}")
+        tell(mut s, .Cancel)
+        assert exchange(mut s, mut wire, mut sign) && wire is .None
+        assert !s.sending && s.live is .None && s.result is .Some(r) && r.status == 200 && r.bytes > 20 && s.reply.text.ends_with("  Stopped")
+        // Opening something else drops it.
+        tell(mut s, .Send)
+        let end = transfuse.now_ms() + 10_000
+        while transfuse.now_ms() < end && s.live is .None { let _ = exchange(mut s, mut wire, mut sign); std.sys.Clock.sleep(std.time.millis(1)) }
+        tell(mut s, .New)
+        let _ = exchange(mut s, mut wire, mut sign)
+        assert s.live is .None && wire is .None && s.reply.text == "" && s.result is .None
+        clean(dir)
+    }
+}

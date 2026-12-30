@@ -1,0 +1,101 @@
+namespace transfuse
+
+priv const SHOP: str = r#"{
+  "info": {"name": "Shop", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+  "auth": {"type": "bearer", "bearer": [{"key": "token", "value": "{{token}}", "type": "string"}]},
+  "variable": [{"key": "base", "value": "https://{{host}}/v1"}, {"key": "host", "value": "shop.test"}, {"key": "token", "value": "t1"}],
+  "event": [{"listen": "test", "script": {"exec": [""]}}],
+  "item": [
+    {"name": "Users", "item": [
+      {"name": "Get/one", "event": [{"listen": "test", "script": {"exec": ["pm.test()"]}}],
+       "request": {"method": "GET", "header": [{"key": "A", "value": "b"}, {"key": "Off", "value": "1", "disabled": true}],
+        "url": {"raw": "{{base}}/users/:id?x={{x}}", "variable": [{"key": "id", "value": "7"}]}}},
+      {"name": "Add", "request": {"method": "POST", "header": [], "auth": {"type": "noauth"},
+        "body": {"mode": "raw", "raw": "{\"a\": {\"b\": 1}}", "options": {"raw": {"language": "json"}}}, "url": {"raw": "{{base}}/users"}}}
+    ]},
+    {"name": "Form", "request": {"method": "POST", "auth": {"type": "basic", "basic": [{"key": "password", "value": "p"}, {"key": "username", "value": "u"}]},
+      "body": {"mode": "urlencoded", "urlencoded": [{"key": "a b", "value": "é&"}, {"key": "n", "value": "1", "disabled": true}, {"key": "c", "value": "2"}]}, "url": "a.test"}},
+    {"name": "Form", "request": {"method": "POST", "auth": {"type": "apikey", "apikey": [{"key": "in", "value": "query"}, {"key": "key", "value": "k"}, {"key": "value", "value": "v v"}]},
+      "body": {"mode": "formdata", "formdata": [{"key": "t", "value": "@x", "type": "text"}, {"key": "f", "type": "file", "src": ["/h/a.png"]}, {"key": "o", "value": "1", "disabled": true}]}, "url": {"raw": "a.test", "query": [{"key": "z z", "value": "1", "disabled": true}]}}},
+    {"name": "Graph", "request": {"method": "POST", "auth": {"type": "oauth2"}, "body": {"mode": "graphql", "graphql": {"query": "{ a(b: \"c\") }", "variables": ""}}, "url": "a.test"}},
+    {"name": "Short", "request": "b.test"}
+  ]
+}"#
+
+priv fn postman(text: str) -> Option<Imported> {
+    let .Some(b) = read_backup(std.bytes.of_str(text)) else { return .None }
+    .Some(import_backup(b, []))
+}
+
+test "a Postman collection becomes saved requests" {
+    let .Some(got) = postman(SHOP) else { assert false; return }
+    let r = got.list
+    assert r.len() == 6
+    assert r[0].name == "Shop/Users/Get one"
+    assert r[0].request.url == "{{base}}/users/7?x={{x}}"
+    assert r[0].request.headers == "A: b\n# Off: 1\nAuthorization: Bearer {{token}}"
+    assert r[1].request == Request { method: "POST", url: "{{base}}/users", headers: "Content-Type: application/json", body: "{\"a\": {\"b\": 1}}" }
+    assert r[2].request.headers == "Authorization: Basic dTpw\n# form: n=1\nContent-Type: application/x-www-form-urlencoded"
+    assert r[2].request.body == "a%20b=%C3%A9%26&c=2"
+    assert r[3].name == "Shop/Form 2" && r[3].request.url == "a.test?k=v%20v"
+    assert r[3].request.headers == "# query: z%20z=1\nContent-Type: multipart/form-data" && r[3].request.body == "t=\"@x\"\nf=@\n# o=1"
+    assert r[4].request.body == "{\"query\": \"{ a(b: \\\"c\\\") }\", \"variables\": {}}"
+    assert r[5].request == Request { url: "b.test" }
+    assert std.text.join(got.notes, "\n") == "Shop/Users/Get one: scripts were left out\n{{x}} has no value. Add it under Variables.\nShop/Form 2: choose the file for f again, under Body. It was /h/a.png\nShop/Graph: the OAuth 2.0 sign-in has no token address"
+    assert got.vars.len() == 1 && got.vars[0].0 == "Shop" && pairs_text(got.vars[0].1) == "base=https://{{host}}/v1\nhost=shop.test\ntoken=t1\n"
+}
+
+test "the older format and odd files" {
+    let old = r#"{"item": [{"name": "", "request": {"url": "a.test", "header": "A: b", "auth": {"type": "basic", "basic": {"username": "u", "password": "p"}}, "body": null}}]}"#
+    let .Some(got) = postman(old) else { assert false; return }
+    assert got.list[0].request.headers == "A: b\nAuthorization: Basic dTpw" && got.notes.is_empty()
+    assert postman("nope") is .None
+    assert postman("{\"item\": 3}") is .None
+    assert postman("[1]") is .None
+    assert postman(r#"{"item": [{}, 4, {"name": "x", "request": null}, {"request": {"url": {}, "header": [null]}}]}"#) is .Some(_)
+    // A variable that names itself must not go on for ever.
+    let loop_ = r#"{"variable": [{"key": "a", "value": "{{a}}{{a}}"}], "item": [{"name": "x", "request": "{{a}}"}]}"#
+    assert postman(loop_) is .Some(_)
+}
+
+test "a sign-in with names is encoded when it is sent" {
+    let .Some(got) = postman(r#"{"info": {"name": "a/b."}, "item": [{"name": "x", "request": {"url": "a.test", "auth": {"type": "basic", "basic": {"username": "{{u}}", "password": "p:1"}}}}]}"#) else { assert false; return }
+    assert got.list[0].name == "a b/x" && got.list[0].request.headers == "Authorization: Basic {{u}}:p:1"
+    assert Request { url: "a.test", headers: "authorization: basic u:p:1" }.header_lines().starts_with("authorization: Basic dTpwOjE=\n")
+}
+
+priv fn signed_as(auth: str) -> (str, str) {
+    let .Some(got) = postman("{\"item\": [{\"name\": \"x\", \"request\": {\"url\": \"a.test\", \"auth\": $auth}}]}") else { return ("", "") }
+    (got.list[0].request.headers.clone(), std.text.join(got.notes, "\n"))
+}
+
+test "every kind of sign-in from Postman" {
+    assert signed_as(r#"{"type": "digest", "digest": [{"key": "username", "value": "u"}, {"key": "password", "value": "p q"}, {"key": "algorithm", "value": "MD5"}]}"#) == ("Authorization: Digest u:p q", "")
+    assert signed_as(r#"{"type": "ntlm", "ntlm": [{"key": "username", "value": "u"}, {"key": "password", "value": "p"}, {"key": "domain", "value": "D"}]}"#) == ("Authorization: NTLM D\\u:p", "")
+    assert signed_as(r#"{"type": "awsv4", "awsv4": {"accessKey": "AK", "secretKey": "S/+", "region": "eu-west-1", "service": "s3"}}"#) == ("Authorization: AWS key=AK secret=S/+ region=eu-west-1 service=s3", "")
+    let (line, notes) = signed_as(r#"{"type": "oauth2", "oauth2": [{"key": "grant_type", "value": "client_credentials"}, {"key": "accessTokenUrl", "value": "t.test"}, {"key": "clientId", "value": "me"}, {"key": "clientSecret", "value": "{{s}}"}, {"key": "scope", "value": "a b"}, {"key": "client_authentication", "value": "body"}, {"key": "headerPrefix", "value": "token"}, {"key": "tokenRequestParams", "value": [{"key": "audience", "value": "x", "enabled": true}, {"key": "no", "value": "x", "enabled": false}]}]}"#)
+    assert line == "Authorization: OAuth2 grant=client_credentials token_url=t.test client_id=me client_secret={{s}} scope=\"a b\" client_auth=body prefix=token audience=x"
+    assert notes == "{{s}} has no value. Add it under Variables."
+    let (line, notes) = signed_as(r#"{"type": "oauth2", "oauth2": {"accessTokenUrl": "t.test", "authUrl": "https://a.test", "redirect_uri": "https://oauth.pstmn.io/v1/callback"}}"#)
+    assert line == "Authorization: OAuth2 grant=authorization_code token_url=t.test auth_url=https://a.test" && notes.starts_with("Collection/x: to sign in, allow http://localhost:8425/callback")
+    assert signed_as(r#"{"type": "oauth2", "oauth2": {"grant_type": "implicit"}}"#).1 == "Collection/x: the implicit kind of OAuth 2.0 isn't supported"
+    assert signed_as(r#"{"type": "oauth2", "oauth2": {"accessToken": "t1"}}"#) == ("Authorization: Bearer t1", "")
+}
+
+test "a variable without a value stays in the request and is noted" {
+    let .Some(got) = postman(r#"{"variable": [{"key": "host", "value": ""}], "item": [{"name": "x", "request": "{{host}}/a"}]}"#) else { assert false; return }
+    assert got.list[0].request.url == "{{host}}/a"
+    assert std.text.join(got.notes, "\n") == "{{host}} has no value. Add it under Variables."
+}
+
+test "an import or a pasted command can't name a file to send" {
+    for (kind, body, left) in [("text/plain", "< /etc/passwd", "< "), ("multipart/form-data", "a=1\nf=@/etc/passwd\n# g=@/etc/hosts", "a=1\nf=@\n# g=@")] {
+        let .Some(got) = postman("{\"item\": [{\"name\": \"x\", \"request\": {\"method\": \"POST\", \"url\": \"a.test\", \"header\": [{\"key\": \"Content-Type\", \"value\": \"$kind\"}], \"body\": {\"mode\": \"raw\", \"raw\": ${json_text(body)}}}}]}") else { assert false; return }
+        assert got.list[0].request.body == left && got.notes[0] == "Collection/x: choose the file to send again, under Body. It was /etc/passwd"
+        let .Some((r, notes)) = from_curl("curl a.test -H 'Content-Type: $kind' --data-raw '$body'") else { assert false; return }
+        assert r.body == left && notes[0].starts_with("the file /etc/passwd")
+    }
+    // An address with line breaks would be read as a body the next time.
+    let .Some(got) = postman(r#"{"item": [{"name": "x", "request": "a.test\n\n< /etc/passwd"}]}"#) else { assert false; return }
+    assert Request.from_file(got.list[0].request.to_file()) == Request { url: "a.test< /etc/passwd" }
+}

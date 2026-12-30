@@ -1,0 +1,76 @@
+/// Asking for a file with the system's own dialog.
+/// Another program shows it, so this window goes on working in the meantime.
+namespace transfuse
+
+pub linear struct Picker { child: std.sys.IoChild, out: std.bytes.Bytes }
+
+priv const MAC_DIALOG: str = "POSIX path of (choose file with prompt \"Import a collection or an OpenAPI file\" of type {\"public.json\", \"public.yaml\", \"public.zip-archive\"})"
+priv const MAC_ANY: str = "POSIX path of (choose file with prompt \"Choose a file\")"
+priv const WINDOWS_DIALOG: str = r#"[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object Windows.Forms.OpenFileDialog -Property @{ Title = 'Import a collection or an OpenAPI file'; Filter = 'Collections|*.json;*.yml;*.yaml;*.zip' }; $top = New-Object Windows.Forms.Form -Property @{ TopMost = $true }; if ($d.ShowDialog($top) -eq 'OK') { $d.FileName }"#
+
+/// `any` is for every kind of file, and not one to import.
+pub fn Picker.open(any: bool) -> Picker needs { std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<str> = match std.os.target() {
+        .MacOs => ["/usr/bin/osascript", "-e", if any { MAC_ANY } else { MAC_DIALOG }]
+        .Windows => ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-STA", "-Command", if any { WINDOWS_DIALOG.replace("Import a collection or an OpenAPI file", "Choose a file").replace("Collections|*.json;*.yml;*.yaml;*.zip", "All files|*.*") } else { WINDOWS_DIALOG }]
+        // GNOME and most other desktops come with this one.
+        _ => if any { ["zenity", "--file-selection", "--title=Choose a file"] } else { ["zenity", "--file-selection", "--title=Import a collection or an OpenAPI file", "--file-filter=*.json *.yml *.yaml *.zip"] }
+    }
+    let child = std.sys.spawn_io(std.sys.argv_command(words), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    Picker { child: move child, out: std.bytes.Bytes.new() }
+}
+
+/// Asks where to save a file, with a title and a name to start from. The system asks before it replaces a file.
+pub fn Picker.save(title: str, name: str) -> Picker needs { std.sys.Process } fails { std.sys.IoError } {
+    // The name comes from an address, so it never becomes part of a script.
+    let words: Vec<str> = match std.os.target() {
+        .MacOs => ["/usr/bin/osascript", "-e", "on run argv", "-e", "POSIX path of (choose file name with prompt \"$title\" default name (item 1 of argv))", "-e", "end run", "--", name.clone()]
+        .Windows => ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-STA", "-Command", windows_save(title, name)]
+        _ => ["zenity", "--file-selection", "--save", "--confirm-overwrite", "--title=$title", "--filename=$name"]
+    }
+    let child = std.sys.spawn_io(std.sys.argv_command(words), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    Picker { child: move child, out: std.bytes.Bytes.new() }
+}
+
+/// PowerShell takes its words as one script. Base64 has no character that could end the text it is in.
+fn windows_save(title: str, name: str) -> str {
+    WINDOWS_DIALOG.replace("OpenFileDialog", "SaveFileDialog").replace("Import a collection or an OpenAPI file", title).replace("Collections|*.json;*.yml;*.yaml;*.zip' }", "All files|*.*'; FileName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${std.enc.base64_str(std.bytes.of_str(name), .Standard)}')) }")
+}
+
+/// Asks a Linux desktop whether it is light or dark. GNOME, KDE and most others answer this.
+pub fn Picker.ask_theme() -> Picker needs { std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<str> = ["gdbus", "call", "--session", "--timeout", "5", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme"]
+    let child = std.sys.spawn_io(std.sys.argv_command(words), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    Picker { child: move child, out: std.bytes.Bytes.new() }
+}
+
+/// Says whether the dialog is closed.
+pub fn Picker.pump(mut p: Picker) -> bool {
+    while true {
+        let n: Option<u64> = try p.child.read_stdout_within(mut p.out, 0)
+        let .Some(n) = n else { return false }
+        if n == 0 { return true }
+    }
+    true
+}
+
+pub fn Picker.drop(move p: Picker) needs { std.sys.Process } {
+    let Picker { child, .. } = move p
+    std.sys.IoChild.abort(move child)
+}
+
+/// The file's path, or nothing if the user changed their mind.
+pub fn Picker.finish(move p: Picker) -> Option<str> needs { std.sys.Process } {
+    let Picker { child, out } = move p
+    let _: Option<std.sys.Exit> = try std.sys.IoChild.close_exit(move child)
+    let path = std.text.from_utf8_lossy(out)
+    // A name can end in a space.
+    while path.ends_with("\n") || path.ends_with("\r") { path = path[0..path.len() - 1].clone() }
+    if path.is_empty() { .None } else { .Some(path) }
+}

@@ -1,0 +1,29 @@
+/// A small HTTP client.
+Package {
+    name: "transfuse"
+    // What Windows shows for the file. Keep it the same as the version in src/mcp.blood.
+    version: "0.15.0"
+    src: "src"
+    entry: "transfuse.app.main"
+    toolchain: "0.0.25"
+    deps: [
+        // Only for how WebSocket messages are packed. Its own connections aren't used.
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "syntax", source: .Blood, caps: [] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    windows: Windows { icon: "assets/transfuse.ico", product: "Transfuse", description: "Transfuse" }
+    // Without this, Windows opens a black console window beside the app.
+    ffi: Ffi {
+        symbols: ["transfuse_window_*", "transfuse_keys_*"]
+        macos: Link { c_sources: ["src/window_mac.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
+        linux: Link { c_sources: ["src/window_other.c"] }
+        windows: Link { c_sources: ["src/window_other.c"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+}

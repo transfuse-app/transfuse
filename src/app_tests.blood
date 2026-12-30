@@ -1,0 +1,389 @@
+namespace transfuse.app
+
+fn sample() -> transfuse.Reply {
+    transfuse.Reply { status: 200, micros: 1500, head: "HTTP/1.1 200\r\nA: b\r\n\r\n", body: std.bytes.of_str("{\"a\":1}") }
+}
+
+priv fn tell(mut s: App, move msg: Msg) needs { std.sys.Fs } {
+    let cmds = ui.Cmds.new<Msg>()
+    s.update(move msg, mut cmds)
+}
+
+test "a request is sent, shown, kept, renamed and deleted" {
+    provide { std.sys.MemFs } {
+        let s = App.start("/box")
+        assert s.saved.is_empty() && s.trouble == ""
+        tell(mut s, .Send)
+        assert !s.sending && s.saved.is_empty()
+        tell(mut s, .Url("a.test/x"))
+        tell(mut s, .Autosave)
+        assert s.saved.is_empty()
+        tell(mut s, .Send)
+        assert s.sending && s.saved.len() == 1 && s.saved[0].name == "a.test x"
+        s.arrived(sample())
+        assert !s.sending && s.reply.text == "{\n  \"a\": 1\n}" && s.reply_head.text == "HTTP/1.1 200\nA: b"
+        tell(mut s, .Name("Users/all"))
+        tell(mut s, .Autosave)
+        assert std.sys.Fs.read_text("/box/Users/all.http")? == "GET a.test/x\n\n"
+        assert !std.sys.Fs.exists("/box/a.test x.http")?
+        assert s.unfolded == ["Users"] && s.saved[0].name == "Users/all"
+        let again = App.start("/box")
+        assert again.saved.len() == 1 && again.saved[0].request.url == "a.test/x"
+        tell(mut s, .Delete)
+        assert s.saved.len() == 1
+        tell(mut s, .Delete)
+        assert s.saved.is_empty() && s.url == "" && !std.sys.Fs.exists("/box/Users")?
+    }
+}
+
+test "a reply stays marked after editing and saving until a fresh reply arrives" {
+    provide { std.sys.MemFs } {
+        let s = App.start("/box")
+        tell(mut s, .Url("a.test?limit=2"))
+        tell(mut s, .Send)
+        s.arrived(sample())
+        tell(mut s, .Name("Products"))
+        tell(mut s, .Save)
+        tell(mut s, .Tab(.Query))
+        assert !s.previous_reply()
+        tell(mut s, .Flip { live: true, i: 0 })
+        tell(mut s, .Autosave)
+        assert s.previous_reply() && !s.dirty && !s.reply.text.is_empty()
+        tell(mut s, .Send)
+        tell(mut s, .Cancel)
+        assert s.previous_reply()
+        tell(mut s, .Send)
+        tell(mut s, .Url("a.test?limit=3"))
+        s.arrived(sample())
+        assert s.previous_reply()
+        tell(mut s, .Send)
+        s.arrived(sample())
+        assert !s.previous_reply()
+        tell(mut s, .Check { i: 0, text: .Some("status is 200") })
+        assert !s.previous_reply() && s.dirty
+        tell(mut s, .Act { which: .Body, act: .Insert { text: "hi" }, pane: transfuse.Pane {} })
+        assert s.previous_reply()
+        tell(mut s, .New)
+        assert !s.previous_reply()
+    }
+}
+
+test "changes are kept when another request is opened" {
+    provide { std.sys.MemFs } {
+        transfuse.save("/box", "b", transfuse.Request { url: "b.test" })?
+        transfuse.save("/box", "a", transfuse.Request { url: "a.test" })?
+        let s = App.start("/box")
+        tell(mut s, .Open(0))
+        assert s.url == "a.test"
+        tell(mut s, .Act { which: .Body, act: .Insert { text: "hi" }, pane: transfuse.Pane {} })
+        // The name is taken, so this one gets a number.
+        tell(mut s, .Name("B"))
+        tell(mut s, .Open(1))
+        assert transfuse.Request.from_file(std.sys.Fs.read_text("/box/B 2.http")?).body == "hi"
+        assert s.saved.len() == 2
+        tell(mut s, .New)
+        assert s.url == "" && s.open is .None
+    }
+}
+
+test "cancelling takes back a request that wasn't sent yet" {
+    provide { std.sys.MemFs } {
+        let s = App.start("/box")
+        tell(mut s, .Url("a.test"))
+        tell(mut s, .Send)
+        assert s.outbox is .Some(_)
+        tell(mut s, .Cancel)
+        assert s.outbox is .None && !s.sending
+    }
+}
+
+test "an import saves everything, keeps what is open and reports" {
+    provide { std.sys.MemFs } {
+        transfuse.save("/box", "m", transfuse.Request { url: "m.test" })?
+        std.sys.Fs.write("/shop.json", std.bytes.of_str(r#"{"item": [{"name": "a", "request": "a.test"}, {"name": "M", "request": "{{x}}"}]}"#))?
+        let s = App.start("/box")
+        tell(mut s, .Open(0))
+        s.import_file("/shop.json")
+        assert s.saved.len() == 3 && s.saved[2].name == "m" && s.open == .Some(2) && s.url == "m.test"
+        assert transfuse.Request.from_file(std.sys.Fs.read_text("/box/Collection/M.http")?).url == "{{x}}"
+        assert s.reply.text == "Imported 2 requests into the Collection folder.\n\nTo check:\n- {{x}} has no value. Add it under Variables.\n"
+        assert s.unfolded == ["Collection"]
+        s.import_file("/box/m.http")
+        assert s.saved.len() == 3 && s.reply.text.starts_with("This isn't a Postman or Bruno collection or")
+        tell(mut s, .Open(0))
+        assert !s.imported
+        std.sys.Fs.write("/api.yaml", std.bytes.of_str("openapi: 3.0.0\ninfo: {title: Api}\nservers: [{url: 'https://a.test'}]\npaths:\n  /x:\n    get: {summary: X}\n"))?
+        s.import_file("/api.yaml")
+        assert s.saved.len() == 4 && s.reply.text == "Imported 1 request into the Api folder.\n"
+        assert std.sys.Fs.read_text("/box/Api/X.http")? == "GET {{baseUrl}}/x\n\n" && std.sys.Fs.read_text("/box/Api/variables.env")? == "baseUrl=https://a.test\n"
+    }
+}
+
+priv fn going_to(s: App) -> str { if s.outbox is .Some(r) { r.url.clone() } else { "" } }
+
+priv fn type_vars(mut s: App, text: str) needs { std.sys.Fs } {
+    tell(mut s, .Act { which: .Vars, act: .Insert { text: text.clone() }, pane: transfuse.Pane {} })
+}
+
+test "a request uses the values of the environment that is chosen" {
+    provide { std.sys.MemFs } {
+        let s = App.start("/box")
+        tell(mut s, .Url("{{host}}/x"))
+        tell(mut s, .Send)
+        assert !s.sending && s.outbox is .None && s.saved.len() == 1
+        assert s.result is .Some(got) && got.error.starts_with("{{host}} has no value. Choose an environment")
+
+        // A new environment, with a name of its own.
+        tell(mut s, .Choose(.Env, 1))
+        assert s.env == "Environment" && s.on_env() && s.ask is .Vars
+        type_vars(mut s, "host = a.test\n# host=no")
+        tell(mut s, .EnvName("Local"))
+        tell(mut s, .Autosave)
+        assert s.envs == ["Local"] && s.env == "Local" && std.sys.Fs.read_text("/box/Local.env")? == "host = a.test\n# host=no"
+        tell(mut s, .Send)
+        assert s.sending && going_to(s) == "a.test/x"
+        assert std.sys.Fs.read_text("/box/{{host}} x.http")? == "GET {{host}}/x\n\n"
+        tell(mut s, .Cancel)
+
+        // A second one. Its name is taken, so it gets a number.
+        tell(mut s, .Choose(.Env, 2))
+        type_vars(mut s, "host=b.test")
+        tell(mut s, .EnvName("local"))
+        tell(mut s, .Send)
+        assert s.env == "local 2" && going_to(s) == "b.test/x"
+        tell(mut s, .Cancel)
+        let again = App.start("/box")
+        assert again.env == "local 2" && again.vars.text == "host=b.test"
+
+        // Back to the first, which is after what is typed is saved.
+        type_vars(mut s, "c=1\n")
+        tell(mut s, .Choose(.Env, 1))
+        assert s.env == "Local" && s.vars.text.starts_with("host = a.test")
+        assert std.sys.Fs.read_text("/box/local 2.env")?.contains("c=1")
+        tell(mut s, .DeleteEnv)
+        tell(mut s, .DeleteEnv)
+        assert s.env == "" && s.envs == ["local 2"] && !std.sys.Fs.exists("/box/Local.env")? && s.vars_at == "variables.env"
+    }
+}
+
+test "folders have values of their own" {
+    provide { std.sys.MemFs } {
+        transfuse.save("/box", "Shop/Users/List", transfuse.Request { url: "{{host}}/{{v}}" })?
+        let s = App.start("/box")
+        tell(mut s, .Open(0))
+        assert s.scopes().len() == 3 && s.vars_at == "variables.env"
+        type_vars(mut s, "host=all.test\nv=1")
+        tell(mut s, .Choose(.Scope, 0))
+        assert s.vars_at == "Shop/variables.env" && s.vars.text == ""
+        type_vars(mut s, "host=shop.test")
+        tell(mut s, .Send)
+        assert going_to(s) == "shop.test/1"
+        // Without values there is no file.
+        tell(mut s, .Act { which: .Vars, act: .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, pane: transfuse.Pane {} })
+        type_vars(mut s, " ")
+        tell(mut s, .New)
+        assert !std.sys.Fs.exists("/box/Shop/variables.env")? && s.vars_at == "variables.env"
+        // A new request in a folder gets its name from its address.
+        tell(mut s, .NewIn("Shop/Users"))
+        tell(mut s, .Url("b.test"))
+        tell(mut s, .Send)
+        assert s.saved[1].name == "Shop/Users/b.test" && s.name == "Shop/Users/b.test"
+        tell(mut s, .Name("Shop/"))
+        tell(mut s, .Autosave)
+        assert s.name == "Shop/b.test" && std.sys.Fs.exists("/box/Shop/b.test.http")?
+    }
+}
+
+test "the list shows folders, and a search opens them" {
+    let s = App {}
+    for name in ["Shop", "Shop/Users/Add", "Shop/Users/List", "Shop 2/x", "z"] { s.saved.push(transfuse.Saved { name: name.clone(), request: transfuse.Request { url: "A.test/$name" } }) }
+    transfuse.order(mut s.saved)
+    let all = lines(s)
+    let names: Vec<str> = []
+    for l in all { names.push("${l.deep}${l.name}") }
+    assert names == ["0Shop", "0Shop 2", "0Shop", "0z"]
+    s.unfolded = ["Shop", "Shop/Users"]
+    assert lines(s).len() == 7
+    s.unfolded = ["Shop/Users"]
+    assert lines(s).len() == 4
+    s.find = " a.TEST/shop/users/l "
+    let all = lines(s)
+    assert all.len() == 3 && all[2].name == "List" && all[2].at == .Some(3) && all[2].deep == 2
+    s.find = "nothing"
+    assert lines(s).is_empty()
+}
+
+/// Sends what is open, and lets it get a reply.
+priv fn sent(mut s: App, status: i64) needs { std.sys.Fs, std.sys.Clock } {
+    tell(mut s, .Send)
+    s.remember(status, 1500)
+    s.arrived(sample())
+}
+
+test "requests that were sent are in the history, and open again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = App.start("/box")
+        assert s.keep_past && s.past.is_empty()
+        tell(mut s, .Url("{{host}}/x"))
+        tell(mut s, .Name("Shop/One"))
+        std.sys.Fs.write("/box/variables.env", std.bytes.of_str("host=a.test"))?
+        sent(mut s, 200)
+        tell(mut s, .Url("b.test/{\"q\"}\n"))
+        sent(mut s, 0)
+        assert s.past.len() == 2 && s.past[0].url == "{{host}}/x" && s.past[1].status == 0
+
+        // The last one is the same as the saved one. The first isn't any more, so it opens as a new one.
+        tell(mut s, .New)
+        tell(mut s, .Settings)
+        tell(mut s, .Again(1))
+        assert s.open == .Some(0) && s.name == "Shop/One" && !s.settings
+        tell(mut s, .Again(0))
+        assert s.open is .None && s.url == "{{host}}/x" && s.name == "Shop/One"
+        sent(mut s, 200)
+        assert s.saved.len() == 2 && s.saved[1].name == "Shop/One 2" && s.past[2].name == "Shop/One 2"
+
+        // A half-written line and a request with a long body.
+        std.sys.Fs.write("/box/.history", std.bytes.of_str("${std.sys.Fs.read_text("/box/.history")?}{\"at\":1"))?
+        let again = App.start("/box")
+        assert again.past == s.past
+        assert std.sys.Fs.read_text("/box/.history")?.split("\n").len() == 4
+        tell(mut again, .New)
+        tell(mut again, .Url("c.test"))
+        again.body = transfuse.Code.of(std.text.repeat("x", 200_000), "json", true)
+        sent(mut again, 200)
+        tell(mut again, .New)
+        tell(mut again, .Delete)
+        tell(mut again, .Delete)
+        again.saved = []
+        tell(mut again, .Again(3))
+        assert again.url == "c.test" && again.body.text == "" && again.trouble.contains("too long")
+
+        // Only the last ones stay.
+        for i in 0..transfuse.HISTORY_MAX { transfuse.add_past("/box", mut again.past, transfuse.Sent.of("$i", transfuse.Request { url: "u" })) }
+        assert again.past.len() == transfuse.HISTORY_MAX && again.past[0].name == "0"
+        assert App.start("/box").past == again.past
+
+        // Turning it off empties it and stays that way.
+        tell(mut again, .KeepHistory(false))
+        assert again.past.is_empty() && std.sys.Fs.read_text("/box/.history")? == "off\n"
+        tell(mut again, .New)
+        tell(mut again, .Url("d.test"))
+        sent(mut again, 200)
+        assert again.past.is_empty() && !App.start("/box").keep_past
+        tell(mut again, .KeepHistory(true))
+        assert App.start("/box").keep_past
+    }
+}
+
+test "days have names" {
+    assert transfuse.day_text(20_817, 20_817) == "Today" && transfuse.day_text(20_816, 20_817) == "Yesterday"
+    assert transfuse.day_text(0, 20_817) == "1 January 1970" && transfuse.day_text(19_782, 20_817) == "29 February 2024"
+}
+
+test "a reply is saved as it came" {
+    provide { std.sys.MemFs } {
+        let s = App.start("/box")
+        let _ = try std.sys.Fs.make_dir_all("/out")
+        // The window shows this one with other spaces, or not at all.
+        for body in [transfuse.bytes_of("{\"a\":1}"), [0u8, 255, 13, 10]] {
+            s.arrived(transfuse.Reply { status: 200, body: body.clone() })
+            s.keep_raw(body.clone())
+            tell(mut s, .SaveReply)
+            assert s.choosing is .Some(.Reply(n)) && n == s.replies && s.raw is .Some(_)
+            s.save_reply(s.replies, "/out/a")
+            assert std.sys.Fs.read("/out/a")? == body && s.trouble == ""
+        }
+        // The text on show is enough for this one.
+        s.arrived(transfuse.Reply { status: 200, body: std.bytes.of_str("hi\r\n") })
+        s.keep_raw(transfuse.bytes_of("hi\r\n"))
+        assert s.raw is .None
+        s.save_reply(s.replies, "/out/b")
+        assert std.sys.Fs.read_text("/out/b")? == "hi\r\n"
+        // Another reply came while the dialog was open.
+        let old = s.replies
+        s.arrived(sample())
+        s.save_reply(old, "/out/c")
+        assert s.trouble.starts_with("Not saved") && !std.sys.Fs.exists("/out/c")?
+        s.save_reply(s.replies, "/nowhere/at/all")
+        assert s.trouble.starts_with("Could not save") || std.sys.Fs.exists("/nowhere/at/all")?
+    }
+}
+
+priv fn json_reply(text: str) -> transfuse.Reply { transfuse.Reply { status: 200, body: std.bytes.of_str(text) } }
+
+test "a value from one reply goes into the next request" {
+    provide { std.sys.MemFs } {
+        transfuse.save("/box", "R/1 in", transfuse.Request { url: "a.test/in", headers: "# @set token = data.token" })?
+        transfuse.save("/box", "R/2 list", transfuse.Request { url: "a.test/{{token}}" })?
+        std.sys.Fs.write("/box/A.env", std.bytes.of_str("token=old"))?
+        std.sys.Fs.write("/box/B.env", std.bytes.of_str(""))?
+        let s = App.start("/box")
+        tell(mut s, .Choose(.Env, 1))
+        tell(mut s, .Open(0))
+        tell(mut s, .Send)
+        s.arrived(json_reply("{\"data\":{\"token\":\"new\"}}"))
+        assert s.carry.miss.is_empty()
+        tell(mut s, .Open(1))
+        tell(mut s, .Send)
+        assert going_to(s) == "a.test/new"
+        tell(mut s, .CopyCurl)
+        assert s.copied is .Some(text) && text.contains("a.test/new")
+
+        // A run says which value was missing, and the next request doesn't use the old one.
+        tell(mut s, .Run("R"))
+        tell(mut s, .StartRun)
+        s.step()
+        s.arrived(json_reply("{}"))
+        assert s.run.steps[0].status == 200 && s.run.steps[0].error == "{{token}} wasn't saved. The reply has no value at data.token." && !s.run.steps[0].well
+        s.step()
+        assert going_to(s) == "a.test/old"
+        s.arrived(json_reply("1"))
+        assert !s.run.on && s.run.steps[1].well
+
+        // It stays with its environment, also when that gets another name.
+        tell(mut s, .Open(0))
+        tell(mut s, .Send)
+        s.arrived(json_reply("{\"data\":{\"token\":\"new\"}}"))
+        tell(mut s, .EnvName("C"))
+        tell(mut s, .Open(1))
+        tell(mut s, .Send)
+        assert s.env == "C" && going_to(s) == "a.test/new"
+        s.arrived(json_reply("1"))
+        tell(mut s, .Choose(.Env, 1))
+        tell(mut s, .Send)
+        assert s.env == "B" && !s.sending && s.result is .Some(r) && r.error.starts_with("{{token}} has no value")
+        assert !std.sys.Fs.read_text("/box/R/1 in.http")?.contains("new")
+    }
+}
+
+test "a backup is saved, and restored after a question" {
+    provide { std.sys.MemFs } {
+        let s = App.start("/box")
+        tell(mut s, .Url("a.test"))
+        tell(mut s, .Name("One"))
+        // What was typed just now is in it, without a click on Save.
+        std.sys.Fs.make_dir_all("/out")?
+        s.save_backup("/out/b.zip")
+        assert s.backed == "Saved 1 request to /out/b.zip"
+        tell(mut s, .Url("changed.test"))
+        tell(mut s, .Save)
+        tell(mut s, .Settings)
+        s.look_back("/out/b.zip")
+        assert s.back is .Some(b) && b.requests == 1 && b.changed == 1
+        tell(mut s, .Restore(false))
+        assert s.back is .None && transfuse.load("/box")?[0].request.url == "changed.test"
+        s.look_back("/out/b.zip")
+        s.now = 1_798_652_465
+        tell(mut s, .Restore(true))
+        assert s.settings && s.saved.len() == 1 && s.saved[0].request.url == "a.test" && s.open is .None
+        let before = "/box/Before restoring 2026-12-30 17.41.05.zip"
+        assert s.backed.ends_with(before)
+        // That one brings back what was there.
+        s.look_back(before)
+        s.now += 60
+        tell(mut s, .Restore(true))
+        assert s.saved[0].request.url == "changed.test"
+        s.look_back("/box/One.http")
+        assert s.back is .None && s.backed.contains("isn't a backup")
+    }
+}

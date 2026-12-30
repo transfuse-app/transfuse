@@ -1,0 +1,116 @@
+/// WebSockets. The ones that say "real" need `tests/server.py` and `TRANSFUSE_LIVE=1`.
+namespace transfuse.app
+
+test "the handshake takes the headers that fit" {
+    assert transfuse.is_socket(" WSS://a.test") && transfuse.is_socket("ws://a") && !transfuse.is_socket("https://a.test/ws://")
+    let r = transfuse.Request { url: "wss://a.test", headers: "Host: b.test\nAuthorization: Basic ann:p w\nsec-websocket-protocol: chat\nSec-WebSocket-Key: old\nUpgrade: websocket\n# Off: 1\nX-A: 1" }
+    let .Ok((host, protocol, rest)) = transfuse.socket_headers(r) else { assert false; return }
+    assert host == "b.test" && protocol == .Some("chat")
+    assert rest == [("Authorization", "Basic YW5uOnAgdw=="), ("X-A", "1"), ("User-Agent", transfuse.AGENT)]
+    for kind in ["Digest a:b", "NTLM a:b", "AWS key=a secret=b"] { assert transfuse.socket_headers(transfuse.Request { headers: "Authorization: $kind" }) is .Err(_) }
+}
+
+test "a connection that fails says why" {
+    let cert = "This computer doesn't trust the certificate of a.test."
+    for (said, want) in [
+        ("depth=0 CN = a\nverify error:num=18:self-signed certificate", "$cert It is self-signed."), ("certificate: Cert Verify Result: CSSMERR_TP_CERT_EXPIRED", "$cert It has expired.")
+        ("verify error:num=62:hostname mismatch", "$cert It is for another server."), ("certificate: RemoteCertificateNameMismatch", "$cert It is for another server."), ("certificate: RemoteCertificateChainErrors UntrustedRoot", cert)
+        ("error:0A00010B:SSL routines::wrong version number", "Could not set up encryption with a.test. Try ws:// if the server has none")
+        ("BIO_lookup_ex:system lib:Name or service not known", "Could not find the server a.test"), ("connect: Connection refused", "The server a.test refused the connection"), ("", "Could not connect to a.test")
+    ] { assert transfuse.why_not("a.test", said) == want }
+}
+
+/// Runs the window's loop until the messages or the error hold a text.
+priv fn until(mut s: App, mut w: Option<transfuse.Socket>, text: str) -> bool needs { std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let end = transfuse.now_ms() + 8_000
+    while transfuse.now_ms() < end {
+        let _ = converse(mut s, mut w)
+        if s.reply.text.contains(text) || (s.result is .Some(r) && r.error.contains(text)) { return true }
+        if s.talk.line is .Off && s.talk.dial is .None { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    std.sys.Stdio.eprintln("Waited for: $text\nGot: ${said(s)}")
+    false
+}
+
+priv fn said(s: App) -> str { if s.result is .Some(r) { r.error.clone() } else { s.reply.text[0..std.text.floor_char_boundary(s.reply.text, std.num.min(s.reply.text.len(), 600))].clone() } }
+
+test "real WebSockets" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("TRANSFUSE_LIVE") is .None { return }
+        let dir = std.path.join(std.sys.Env.var("RUNNER_TEMP") ?? std.sys.Env.var("TMPDIR") ?? "/tmp", "transfuse-socket")
+        let w: Option<transfuse.Socket> = .None
+        defer if move w is .Some(old) { transfuse.Socket.drop(move old) }
+        let s = App.start(dir)
+        tell(mut s, .Url("ws://127.0.0.1:8765/a?b=1"))
+        s.headers = transfuse.Code.of("X-A: é\nSec-WebSocket-Protocol: chat", "headers", true)
+        s.talk.dial = .Some(s.request())
+        assert until(mut s, mut w, "Connected") && s.talk.line is .Open && s.reply_head.text.starts_with("HTTP/1.1 101")
+        for (say, want) in [("headers", "\"path\": \"/a?b=1\""), ("日本 é\n2", "< 日本 é\n2"), ("ping", "< pong p1"), ("parts", "< one two"), ("bytes", "< 20 B of data: 00 01 02")] {
+            s.talk.say.push(say.clone())
+            assert until(mut s, mut w, want)
+        }
+        assert s.reply.text.contains("\"X-A\": \"") && s.reply.text.contains("\"Sec-WebSocket-Protocol\": \"chat\"") && s.reply.text.contains("> ping")
+        assert s.talk.sent == 5 && s.talk.came == 5
+        // A message that doesn't fit into the pipe at once.
+        let big = std.text.repeat("0123456789", 100_000)
+        s.talk.say.push(big)
+        assert until(mut s, mut w, "< 0123456789") && s.talk.came == 6 && s.reply.text.contains("(cut off, 1.00 MB in all)")
+        tell(mut s, .HangUp)
+        assert until(mut s, mut w, "  Closed") && s.talk.line is .Off && w is .None
+
+        for (say, want) in [("bye", "The server closed the connection: 4001 done"), ("drop", "The connection was lost"), ("wrong", "isn't a WebSocket message")] {
+            s.talk.dial = .Some(s.request())
+            s.talk.say = []
+            assert until(mut s, mut w, "Connected")
+            s.talk.say.push(say.clone())
+            assert until(mut s, mut w, want) && s.talk.line is .Off && w is .None
+        }
+        for (url, want) in [
+            ("ws://127.0.0.1:8765/no", "It answered 200 OK"), ("ws://127.0.0.1:9", "refused the connection"), ("ws://nosuch.invalid/", "Could not find the server nosuch.invalid")
+            ("wss://localhost:8766/", "doesn't trust the certificate of localhost"), ("ws://a b\"'/", "This address isn't right"), ("wss://127.0.0.1:8765/", "Could not set up encryption with 127.0.0.1")
+        ] {
+            s.talk.dial = .Some(transfuse.Request { url: url.clone() })
+            assert until(mut s, mut w, want) && s.talk.line is .Off && w is .None
+        }
+    }
+}
+
+/// Needs the internet, so it only runs with `TRANSFUSE_WSS=1`. One of the first two servers has to answer.
+test "a real encrypted WebSocket, and certificates that are wrong" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("TRANSFUSE_WSS") is .None { return }
+        let w: Option<transfuse.Socket> = .None
+        defer if move w is .Some(old) { transfuse.Socket.drop(move old) }
+        let s = App.start("/nowhere")
+        let good: u64 = 0
+        for url in ["wss://ws.postman-echo.com/raw", "wss://echo.websocket.org"] {
+            s.talk.dial = .Some(transfuse.Request { url: url.clone() })
+            s.talk.say = []
+            if !until(mut s, mut w, "Connected") { continue }
+            s.talk.say.push("hello there")
+            if until(mut s, mut w, "< hello there") { good += 1 }
+        }
+        std.sys.Stdio.eprintln("$good of 2 servers answered")
+        assert good > 0
+        // One has expired, and one is for another name. A server that is only slow gets another try.
+        for host in ["expired.x1.test-certs.letsencrypt.org", "8-8-8-8.nip.io"] {
+            let refused = false
+            for _ in 0..3 {
+                if refused { break }
+                s.talk.dial = .Some(transfuse.Request { url: "wss://$host/" })
+                refused = until(mut s, mut w, "doesn't trust the certificate of $host")
+                assert !said(s).contains("answered") && !(s.talk.line is .Open)
+            }
+            assert refused
+        }
+    }
+}
+
+test "a long log loses its older half" {
+    let c = transfuse.Code { lang: "log", editable: false }
+    for i in 0..100 { c.add_line("12:00:00 < message é $i", 1000) }
+    assert c.text.len() <= 1000 && c.text.starts_with("12:00:00 < message é ") && c.text.ends_with(" 99")
+    let again = transfuse.Code.of(c.text, "log", false)
+    assert again.starts == c.starts && again.ascii == c.ascii && again.cols == c.cols
+}

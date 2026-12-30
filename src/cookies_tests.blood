@@ -1,0 +1,22 @@
+namespace transfuse
+
+test "cookies are counted, cleared and turned off" {
+    provide { std.sys.MemFs } {
+        assert cookies_in("/box") == .Some(0)
+        let r = Request { url: "a.test" }
+        assert cookie_config("/box", r) == "cookie = \"/box/.cookies\"\ncookie-jar = \"/box/.cookies\"\n"
+        std.sys.Fs.write("/box/.cookies", std.bytes.of_str("# Netscape HTTP Cookie File\n\na.test\tFALSE\t/\tFALSE\t0\ta\t1\n#HttpOnly_a.test\tFALSE\t/\tFALSE\t0\tb\t2\n"))?
+        assert cookies_in("/box") == .Some(2)
+        // A cookie that the user typed is the only one that is sent.
+        r.headers = "cookie: a=b"
+        assert cookie_config("/box", r) == ""
+        r.headers = "# Cookie: a=b"
+        assert cookie_config("/box", r) != "" && cookie_config("/a=b", r) == ""
+        assert clear_cookies("/box", true)
+        assert cookies_in("/box") == .Some(0)
+        assert clear_cookies("/box", false)
+        assert cookies_in("/box") is .None && cookie_config("/box", r) == ""
+        assert clear_cookies("/box", true)
+        assert cookies_in("/box") == .Some(0)
+    }
+}

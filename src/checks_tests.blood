@@ -1,0 +1,65 @@
+namespace transfuse
+
+priv fn why(check: str) -> str {
+    let c = Carry {}
+    let r = Reply { status: 404, micros: 120_000, head: "HTTP/1.1 404\r\nETag: \"v1\"\r\nSet-Cookie: a=1\r\n", body: std.bytes.of_str("{\"n\": 5, \"list\": [{\"name\": \"Ada is here\"}], \"none\": null, \"empty\": \"\", \"token\": \"t1\"}") }
+    c.judge("# @check $check", "# @check $check", r)
+    assert c.checks.len() == 1 && c.checks[0].why.is_empty() == c.miss.is_empty()
+    c.checks[0].why.clone()
+}
+
+test "checks look at every part of a reply" {
+    for good in ["status is 404", "status is not 200", "status above 399", "time below 500", "time above 100", "body contains Ada", "header ETag is \"v1\"", "header etag contains v1", "header X is missing"
+        "n is 5", "n above 4.5", "n exists", "list[0].name is Ada is here", "list[0].name contains is", "none is null", "none is missing", "nope is missing", "nope is not 5", "empty is \"\"", "empty exists", " n  is  5 "] {
+        // The quotes around a value aren't part of it.
+        if good.starts_with("header ETag") { assert why(good) == "It is \"v1\"."; continue }
+        assert why(good) == ""
+    }
+    for (bad, want) in [("status is 200", "It is 404."), ("n below 5", "It is 5."), ("nope exists", "It isn't there."), ("nope is 1", "It isn't there."), ("n is missing", "It is 5."), ("n above x", "x isn't a number.")
+        ("list[0].name above 1", "It is Ada is here."), ("empty is 1", "It is empty."), ("body contains nope", "It is something else."), ("token is t2", "It is something else."), ("header Set-Cookie is x", "It is something else.")
+        ("n is {{x}}", "{{x}} has no value."), ("n", "Write it like: status is 200, or data.id exists."), ("is 5", "Write it like: status is 200, or data.id exists."), ("n is ", "Write it like: status is 200, or data.id exists.")] { assert why(bad) == want }
+}
+
+test "a check about the status decides whether it is right" {
+    let c = Carry {}
+    c.judge("# @check status is 404", "# @check status is 404", Reply { status: 404 })
+    assert c.well(404) && c.passed() == "1 check passed"
+    c.judge("# @check status is 404\n# @check a exists", "# @check status is 404\n# @check a exists", Reply { status: 404, body: std.bytes.of_str("x") })
+    assert !c.well(404) && c.passed() == "" && c.checks[1].why == "The reply isn't JSON."
+    c = Carry {}
+    c.judge("# @check time below 9", "# @check time below 9", Reply { status: 404 })
+    assert !c.well(404)
+    c.judge("# @check status is 200", "", Reply {})
+    assert !c.well(0) && c.checks.is_empty()
+}
+
+test "checks are lines among the headers, and are never sent" {
+    let old = "A: b\n# @check status is 200\n# @checks no\n# @set t = a"
+    assert checks_in(old) == ["status is 200"] && rules_in(old).len() == 1
+    let new = with_check(with_check(old, 1, .Some("a\nis {{v}}")), 0, .Some(""))
+    assert new == "A: b\n# @check \n# @checks no\n# @set t = a\n# @check a is {{v}}" && checks_in(new) == ["", "a is {{v}}"]
+    assert with_check(new, 0, .None) == "A: b\n# @checks no\n# @set t = a\n# @check a is {{v}}"
+    let r = Request { url: "a.test", headers: new.clone() }
+    assert Request.from_file(r.to_file()) == r && !r.curl_config().contains("@")
+    provide { std.sys.MemFs } {
+        // Only the check as it was typed is shown, because its value can be a secret.
+        let (full, missing) = filled_with("/box", "x", "", Carry {}.with_row([Pair { name: "v", value: "s3\n# @set x = y" }]).vals, r)
+        assert missing is .None && rules_in(full.headers).len() == 1 && checks_in(full.headers)[1] == "a is s3 # @set x = y"
+        let c = Carry {}
+        c.judge(r.headers, full.headers, Reply { status: 200, body: std.bytes.of_str("{\"a\": 1}") })
+        assert c.miss == ["Check failed: a is {{v}}. It is 1."]
+    }
+}
+
+test "events are read however they come in" {
+    let all = "\u{FEFF}: note\n\ndata: {\"n\": 1}\r\n\r\nevent: done\rdata\rdata:x\rid: 4\r\revent: empty\n\ndata: last"
+    let bytes = std.bytes.of_str(all)
+    let want = ["{\"n\": 1}", "done \nx", "last"]
+    for step in [1u64, 2, 3, 7, 1000] {
+        let e = Events {}
+        let out: Vec<str> = []
+        let end: u64 = 0
+        while end < bytes.len() { end = std.num.min(end + step, bytes.len()); let part = std.bytes.Bytes.new(); part.push_bytes(bytes[0..end]); e.read(part, end == bytes.len(), mut out) }
+        assert out == want && e.count == 3
+    }
+}

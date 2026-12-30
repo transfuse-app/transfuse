@@ -1,0 +1,123 @@
+/// A backup of everything in the folder with the requests, as one zip, and putting one back.
+/// Reading a zip is in src/backup.blood, which is about the backups of Postman.
+namespace transfuse
+
+/// One file, by its place in the folder, such as `Shop/List.http`.
+@derive(Eq)
+pub struct Kept { name: str, data: Vec<u8> }
+
+/// It is in every backup, so another zip isn't taken for one.
+priv const MARK: str = "transfuse-backup.txt"
+/// Tokens and cookies stay out: they are secrets that a new sign-in brings back.
+priv const SETTINGS: [str; 6] = [".theme", ".view", ".proxy", ".certificates", ".environment", ".history"]
+
+/// Whether a file belongs in a backup. A name from a zip can't lead out of the folder either.
+priv fn belongs(name: str) -> bool {
+    for s in SETTINGS { if name == s { return true } }
+    for part in name.split("/") {
+        if part.is_empty() || part.starts_with(".") { return false }
+        for c in part.chars() { if c < 32 || c == '\\' || c == ':' { return false } }
+    }
+    name.ends_with(".http") || name.ends_with(".env")
+}
+
+/// Every file that belongs in a backup. It fails if one can't be read, so that a backup never lacks one unnoticed.
+pub fn kept_in(folder: str) -> Vec<Kept> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Kept> = []
+    if std.sys.Fs.exists(folder)? { keep_from(folder, "", 0, mut out)? }
+    out
+}
+
+priv fn keep_from(folder: str, dir: str, deep: u64, mut out: Vec<Kept>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(std.path.join(folder, dir))? {
+        let name = join_name(dir, e.name)
+        if e.kind == .Dir {
+            // The app doesn't look deeper either.
+            if deep < 30 && !e.name.starts_with(".") { keep_from(folder, name, deep + 1, mut out)? }
+        } else if belongs(name) { out.push(Kept { name, data: std.sys.Fs.read(std.path.join(folder, name))? }) }
+    }
+}
+
+pub fn requests_in(list: Vec<Kept>) -> u64 {
+    let n: u64 = 0
+    for k in list { if k.name.ends_with(".http") { n += 1 } }
+    n
+}
+
+/// The files as a zip, or nothing if they are too many or too large for one that can be read again.
+pub fn zip(list: Vec<Kept>) -> Option<Vec<u8>> {
+    let all: Vec<Kept> = [Kept { name: MARK, data: std.bytes.of_str("A backup of Transfuse. Open Settings in the app to restore it.\n") }]
+    let size: u64 = 0
+    for k in list { size += k.data.len(); all.push(k.clone()) }
+    if all.len() > 65_535 || size > FILE_MAX - 1000 { return .None }
+    let out: Vec<u8> = []
+    let index: Vec<u8> = []
+    for k in all {
+        let at = out.len()
+        let facts: Vec<u8> = []
+        // Version 2.0, a name in UTF-8, not compressed, and 1 January 1980, because a zip needs a date.
+        for (n, v) in [(2u64, 20u64), (2, 0x0800), (2, 0), (2, 0), (2, 33), (4, std.hash.crc32(k.data).to_u64()), (4, k.data.len()), (4, k.data.len()), (2, k.name.len()), (2, 0)] { push_number(mut facts, n, v) }
+        let name = std.bytes.of_str(k.name)
+        push_number(mut out, 4, 0x04034b50)
+        out.append_cloned(facts)
+        out.append_cloned(name)
+        out.append_cloned(k.data)
+        push_number(mut index, 4, 0x02014b50)
+        push_number(mut index, 2, 20)
+        index.append_cloned(facts)
+        for (n, v) in [(2u64, 0u64), (2, 0), (2, 0), (4, 0), (4, at)] { push_number(mut index, n, v) }
+        index.append_cloned(name)
+    }
+    let at = out.len()
+    out.append_cloned(index)
+    push_number(mut out, 4, 0x06054b50)
+    for (n, v) in [(2u64, 0u64), (2, 0), (2, all.len()), (2, all.len()), (4, index.len()), (4, at), (2, 0)] { push_number(mut out, n, v) }
+    .Some(out)
+}
+
+/// A number in `n` bytes, the lowest first.
+priv fn push_number(mut out: Vec<u8>, n: u64, v: u64) {
+    let left = v
+    for _ in 0..n { out.push((left % 256).to_u8()); left /= 256 }
+}
+
+/// The files in a backup, or why it can't be used. One damaged file is enough to refuse all of it.
+pub fn unzip_kept(bytes: Vec<u8>) -> Result<Vec<Kept>, str> {
+    let ours = false
+    let out: Vec<Kept> = []
+    for f in unzip(bytes) ?? [] {
+        if f.name == MARK { ours = true; continue }
+        let .Some(data) = f.data else { if belongs(f.name) { return .Err("This backup is damaged, so nothing was changed.") }; continue }
+        if belongs(f.name) { out.push(Kept { name: f.name.clone(), data: data.clone() }) }
+    }
+    if ours { .Ok(out) } else { .Err("This isn't a backup of Transfuse. To bring in requests from another app, click Import.") }
+}
+
+/// How many files here are different from the ones in the backup, and would be replaced.
+pub fn replaced_by(folder: str, list: Vec<Kept>) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for k in list {
+        let here: Option<Vec<u8>> = try std.sys.Fs.read(std.path.join(folder, k.name))
+        if here is .Some(h) && h != k.data { n += 1 }
+    }
+    n
+}
+
+/// Writes the files of a backup over the ones here. Files that aren't in it stay.
+pub fn put_back(folder: str, list: Vec<Kept>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for k in list {
+        let path = std.path.join(folder, k.name)
+        if (try std.sys.Fs.read(path)) is .Ok(h) && h == k.data { continue }
+        std.sys.Fs.make_dir_all(std.path.join(folder, split_name(k.name).0))?
+        std.sys.Fs.write(path, k.data)?
+    }
+}
+
+/// `Transfuse backup 2026-12-30 17.41.05.zip`, for seconds since 1970. Windows allows no colon in it.
+pub fn backup_name(what: str, now: i64) -> str {
+    let d = std.time.civil_from_days(now / 86_400)
+    let s = (now % 86_400).to_u64()
+    "$what ${d.year}-${two_digits(d.month.to_u64())}-${two_digits(d.day.to_u64())} ${two_digits(s / 3600)}.${two_digits(s / 60 % 60)}.${two_digits(s % 60)}.zip"
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

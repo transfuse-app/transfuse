@@ -1,0 +1,118 @@
+/// What a reply has to be like, for example `status is 200` or `data.id exists`. A request says so in lines
+/// among its headers, such as `# @check status is 200`, which aren't sent.
+namespace transfuse
+
+priv const CHECK: str = "# @check"
+
+/// How a check went. `why` is empty if the reply is like that.
+@derive(Eq)
+pub struct Judged { text: str, why: str = "" }
+
+/// The check in a line of the headers.
+priv fn check_on(line: str) -> Option<str> {
+    if line == CHECK { return .Some("") }
+    if line.starts_with("$CHECK ") { .Some(line[CHECK.len() + 1..line.len()].clone()) } else { .None }
+}
+
+/// The checks, as they were typed.
+pub fn checks_in(headers: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in headers.lines() { if check_on(line) is .Some(text) { out.push(text) } }
+    out
+}
+
+/// The headers with another check at `i`, or without that one. One place after the last is a new check.
+pub fn with_check(headers: str, i: u64, text: Option<str>) -> str {
+    let out: Vec<str> = []
+    let new: Option<str> = if text is .Some(t) { .Some("$CHECK $t".replace("\r", "").replace("\n", " ")) } else { .None }
+    let at: u64 = 0
+    for line in headers.lines() {
+        if check_on(line) is .None { out.push(line.clone()); continue }
+        if at != i { out.push(line.clone()) } else if new is .Some(n) { out.push(n.clone()) }
+        at += 1
+    }
+    if i >= at && new is .Some(n) { out.push(n.clone()) }
+    std.text.join(out, "\n")
+}
+
+/// What a check looks at, how it compares that, and with what.
+pub fn read_check(text: str) -> Option<(str, str, str)> {
+    let t = text.trim()
+    let first = t.len()
+    let how = ""
+    // The first of these words counts, so the value can have them too. `is not` comes before `is`.
+    for word in ["is not", "is", "contains", "above", "below"] {
+        if (try t.find(" $word ")) is .Ok(i) && i < first { first = i; how = word.clone() }
+    }
+    let want = ""
+    if how.is_empty() {
+        if !t.ends_with(" exists") { return .None }
+        first = t.len() - 7
+        how = "exists"
+    } else {
+        want = t[first + how.len() + 2..t.len()].trim().clone()
+        if how == "is" && want == "missing" { how = "missing" }
+        if want.len() > 1 && want.starts_with("\"") && want.ends_with("\"") { want = want[1..want.len() - 1].clone() } else if want.is_empty() { return .None }
+    }
+    let what = t[0..first].trim().clone()
+    if what.is_empty() { .None } else { .Some((what, how, want)) }
+}
+
+/// Looks whether the reply is like the checks say. `asked` has them as they were typed, and `full` with their values
+/// filled in. Those are often secrets, so only the typed ones are shown. Goes after `take`.
+pub fn Carry.judge(mut c: Carry, asked: str, full: str, r: Reply) {
+    c.checks = []
+    c.expected = false
+    if r.status == 0 { return }
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(r.body, 200)
+    let ready = checks_in(full)
+    let typed = checks_in(asked)
+    for i in 0..std.num.min(typed.len(), ready.len()) {
+        if typed[i].trim().is_empty() { continue }
+        let why = what_is_wrong(ready[i], r, read)
+        if why.is_empty() && read_check(ready[i]) is .Some((what, _, _)) && what == "status" { c.expected = true }
+        if !why.is_empty() { c.miss.push("Check failed: ${typed[i].trim()}. $why") }
+        c.checks.push(Judged { text: typed[i].clone(), why })
+    }
+}
+
+/// Whether nobody has to look at a reply. A check that says which status is right decides about that.
+pub fn Carry.well(c: Carry, status: i64) -> bool { (went_well(status) || (status > 0 && c.expected)) && c.miss.is_empty() }
+
+/// How many checks there were, if all of them went well.
+pub fn Carry.passed(c: Carry) -> str {
+    if c.checks.is_empty() || !c.miss.is_empty() { "" } else if c.checks.len() == 1 { "1 check passed" } else { "${c.checks.len()} checks passed" }
+}
+
+priv fn what_is_wrong(check: str, r: Reply, read: Option<std.json.Value>) -> str {
+    let .Some((what, how, want)) = read_check(check) else { return "Write it like: status is 200, or data.id exists." }
+    let open = left_in(want)
+    if !open.is_empty() { return "{{${open[0]}}} has no value." }
+    let got: Option<str> = .None
+    if what == "status" { got = .Some("${r.status}") }
+    else if what == "time" { got = .Some("${r.micros / 1000}") }
+    else if what == "body" { got = .Some(std.text.from_utf8_lossy(r.body)) }
+    else if header_of(what) is .Some(name) { let value = r.header(name); if !value.is_empty() { got = .Some(value) } }
+    else if read is .Some(v) { got = dig(v, what) }
+    else { return "The reply isn't JSON." }
+    let .Some(got) = got else { return if how == "missing" || how == "is not" || (how == "is" && want == "null") { "" } else { "It isn't there." } }
+    let good = match how {
+        "exists" => true
+        "missing" => false
+        "is" => got == want
+        "is not" => got != want
+        "contains" => got.contains(want)
+        _ => {
+            let a: Option<f64> = try std.num.parse_f64(got.trim())
+            let b: Option<f64> = try std.num.parse_f64(want)
+            if b is .None { return "$want isn't a number." }
+            if a is .Some(a) && b is .Some(b) { if how == "above" { a > b } else { a < b } } else { false }
+        }
+    }
+    if good { return "" }
+    // This also goes to the log of a CI job.
+    if what == "body" || is_secret(what) { return "It is something else." }
+    let shown = got.replace("\r", " ").replace("\n", " ")
+    if shown.len() > 80 { shown = "${shown[0..std.text.floor_char_boundary(shown, 80)]}..." }
+    if shown.is_empty() { "It is empty." } else { "It is $shown." }
+}

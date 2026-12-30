@@ -1,0 +1,79 @@
+/// The requests that were sent, for the History list. They stay on this computer, in one file beside the saved ones.
+namespace transfuse
+
+/// One JSON object a line, the newest last. Or only `off`.
+priv const HISTORY: str = ".history"
+pub const HISTORY_MAX: u64 = 200
+/// A longer body isn't kept.
+priv const BODY_MAX: u64 = 100_000
+
+/// A request as it was typed, so the values of an environment aren't in it. `at` is in seconds, in local time.
+@derive(std.Json, Eq)
+pub struct Sent { at: i64, name: str, method: str, url: str, headers: str, body: str, cut: bool, status: i64, micros: i64 }
+
+pub fn Sent.of(name: str, r: Request) -> Sent {
+    let cut = r.body.len() > BODY_MAX
+    Sent { at: 0, name: name.clone(), method: r.method.clone(), url: r.url.clone(), headers: r.headers.clone(), body: if cut { "" } else { r.body.clone() }, cut, status: 0, micros: 0 }
+}
+
+pub fn Sent.request(p: Sent) -> Request {
+    Request { method: p.method.clone(), url: p.url.clone(), headers: p.headers.clone(), body: p.body.clone() }
+}
+
+/// What is in the history, or nothing if it is turned off.
+pub fn past_in(folder: str) -> Option<Vec<Sent>> needs { std.sys.Fs } {
+    let text = read_text(std.path.join(folder, HISTORY)) ?? ""
+    if text.trim() == "off" { return .None }
+    let out: Vec<Sent> = []
+    let lines: u64 = 0
+    for line in text.lines() {
+        lines += 1
+        // A line that was only half written doesn't lose the others.
+        let one: Option<Sent> = try std.json.decode<Sent>(line)
+        if one is .Some(p) { out.push(p.clone()) }
+    }
+    trim_past(mut out)
+    if lines > out.len() { write_past(folder, out) }
+    .Some(out)
+}
+
+/// Adds one to the list and to the end of the file, so two open windows don't undo each other.
+pub fn add_past(folder: str, mut list: Vec<Sent>, p: Sent) needs { std.sys.Fs } {
+    let path = std.path.join(folder, HISTORY)
+    list.push(p.clone())
+    trim_past(mut list)
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { write_past(folder, list); return }
+    let fd: Option<std.os.Fd> = try std.sys.Fs.open(path, .Append)
+    let .Some(fd) = move fd else { return }
+    let _: Option<()> = try std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(p)}\n"))
+    let _: Option<()> = try std.sys.Fs.close(move fd)
+}
+
+/// Empties the history, and turns it on or off.
+pub fn clear_past(folder: str, on: bool) needs { std.sys.Fs } {
+    let _ = try replace_file(std.path.join(folder, HISTORY), if on { "" } else { "off\n" })
+}
+
+priv fn trim_past(mut list: Vec<Sent>) { while list.len() > HISTORY_MAX { let _ = try list.remove(0) } }
+
+priv fn write_past(folder: str, list: Vec<Sent>) needs { std.sys.Fs } {
+    let text = ""
+    for p in list { text.push("${std.json.encode(p)}\n") }
+    let _ = try replace_file(std.path.join(folder, HISTORY), text)
+}
+
+/// The seconds since 1970 on the clock on the wall.
+pub fn local_s() -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let zone: Option<i64> = try std.sys.Clock.zone_offset(now)
+    now.ns / 1_000_000_000 + (zone ?? 0)
+}
+
+/// `Today`, `Yesterday` or a date, for days since 1970.
+pub fn day_text(day: i64, today: i64) -> str {
+    if day == today { return "Today" }
+    if day == today - 1 { return "Yesterday" }
+    let d = std.time.civil_from_days(std.num.min(std.num.max(day, 0), 1_000_000))
+    let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    "${d.day.to_u64()} ${names[d.month.to_u64() - 1]} ${d.year}"
+}

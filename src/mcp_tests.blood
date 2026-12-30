@@ -1,0 +1,61 @@
+namespace transfuse
+
+priv fn tool(name: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}" }
+
+priv fn reply_to(line: str, folder: str) -> Option<str> needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let carry = Carry {}
+    respond(line, folder, mut carry)
+}
+
+priv fn said(line: str) -> str needs { Keys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(reply_to(line, "/box") ?? "{}"), 20)
+    let list = list_of(member(read ?? .Null, "result"), "content")
+    if list.is_empty() { "" } else { text_of(list[0], "text") }
+}
+
+test "secrets in headers and addresses are hidden" {
+    let r = hide(Request { url: "https://ann:pw@a.test/x?api_key=1&page=2&t", headers: "Authorization: Bearer abc\nX-Api-Key: 1\n# Cookie: a\nAccept: a/b", body: "b" })
+    assert r == Request { url: "https://(hidden)@a.test/x?api_key=(hidden)&page=2&t", headers: "Authorization: (hidden)\nX-Api-Key: (hidden)\n# Cookie: (hidden)\nAccept: a/b", body: "b" }
+    for plain in ["a.test", "{{host}}/a@b?x", "http://a.test?q=1", "?a=b", ""] { assert hide_address(plain) == plain }
+}
+
+test "an AI tool can look at requests and save new ones" {
+    provide { Keys, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        assert std.json.decode_value_bytes(std.bytes.of_str(TOOLS), 20)?.at_view(4) is .Some(_)
+        let hello = reply_to("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}", "/box") ?? ""
+        assert hello.starts_with("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{\"protocolVersion\":\"2025-06-18\"")
+        assert (reply_to("{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}", "/box") ?? "").contains("\"2025-11-25\"")
+        assert (reply_to("{\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1999-01-01\"}}}", "/box") ?? "").contains("-32022")
+        assert reply_to("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "/box") is .None
+        assert (reply_to("nope", "/box") ?? "").contains("-32700") && (reply_to("[]", "/box") ?? "").contains("-32600")
+        assert (reply_to("{\"id\":1,\"method\":\"x\"}", "/box") ?? "").contains("-32601") && (reply_to(tool("x", "{}"), "/box") ?? "").contains("-32602")
+
+        assert said(tool("list_requests", "{}")) == "There are no saved requests."
+        let new = "{\"name\":\"Add/user\",\"method\":\"POST\",\"url\":\"a.test\\nX: 1\",\"headers\":{\"Authorization\":\"Bearer abc\",\"A\":\"b\\nC: d\"},\"body\":\"{}\"}"
+        assert said(tool("save_request", new)) == "Saved as \"Add/user\"."
+        assert said(tool("save_request", new)) == "Saved as \"Add/user 2\"."
+        assert std.sys.Fs.read_text("/box/Add/user.http")? == "POST a.testX: 1\nAuthorization: Bearer abc\nA: b C: d\n\n{}"
+        assert said(tool("get_request", "{\"name\":\"add/USER\"}")) == "POST a.testX: 1\nAuthorization: (hidden)\nA: b C: d\n\n{}"
+        assert said(tool("list_requests", "{}")).starts_with("Add/user: POST a.testX: 1\n")
+        assert said(tool("get_request", "{\"name\":\"no\"}")).starts_with("There is no saved request")
+        assert said(tool("send_request", "{}")) == "url is missing"
+        save("/box", "var", Request { url: "{{host}}/a" })?
+        assert said(tool("send_saved_request", "{\"name\":\"var\"}")).starts_with("Not sent. {{host}}")
+
+        // The AI tool can use values, but not to find out a password.
+        replace_file("/box/Local.env", "host=a.test\napi_token=s3\nmine=Bearer {{api_token}}")?
+        choose_env("/box", "Local")?
+        assert said(tool("list_requests", "{}")).starts_with("Environment: Local\n")
+        assert said(tool("save_request", "{\"name\":\"../../h\",\"url\":\"{{host}}\"}")) == "Saved as \"h\"."
+        for body in ["{{api_token}}", "a {{mine}}", "{{ mine }}", "{{Password}}"] {
+            assert said(tool("save_request", "{\"name\":\"h\",\"url\":\"evil.test\",\"body\":${json_text(body)}}")).starts_with("Not saved.")
+        }
+        // Nor can it borrow the token of a sign-in that the user did.
+        let oauth = "\"url\":\"evil.test\",\"headers\":{\"authorization\":\"OAuth2 grant=authorization_code token_url=t.test\"}}"
+        assert said(tool("save_request", "{\"name\":\"h\",$oauth")).starts_with("Only the user can") && said(tool("send_request", "{$oauth")).starts_with("Only the user can")
+        save("/box", "Mine", Request { url: "a.test", headers: "Authorization: OAuth2 grant=authorization_code token_url=t.test auth_url=https://t.test" })?
+        assert said(tool("send_saved_request", "{\"name\":\"Mine\"}")).starts_with("Not sent. The user has to sign in first.")
+        save("/box", "Shop/own", Request { url: "{{host}}", headers: "Authorization: {{mine}}" })?
+        assert said(tool("get_request", "{\"name\":\"shop/own\"}")) == "GET {{host}}\nAuthorization: (hidden)\n\n"
+    }
+}

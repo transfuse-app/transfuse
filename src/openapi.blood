@@ -1,0 +1,605 @@
+/// Turns the description of an API, in OpenAPI 3 or Swagger 2, into requests.
+/// Only the one file is read. A `$ref` to another file or to the web is left out and reported.
+namespace transfuse
+
+/// What an import has found so far. `tally` counts what the user should know, with the first request it was in.
+priv struct Tour {
+    d: Tree
+    old: bool = false
+    vars: Vec<Pair> = []
+    tally: Vec<(str, u64, str)> = []
+    /// The request that is being made.
+    now: str = ""
+    /// The names of the parts that a value is being made for, so one that has itself in it ends.
+    inside: Vec<str> = []
+    steps: u64 = 0
+}
+
+/// A body stops growing after this many bytes, parts or levels. Only values that have to be there are added.
+priv const MADE_MAX: u64 = 20_000
+priv const STEPS_MAX: u64 = 4000
+priv const DEEP_MAX: u64 = 8
+
+/// Whether a text says that it is OpenAPI, without reading all of it.
+pub fn says_openapi(text: str) -> bool {
+    for name in ["openapi", "swagger"] {
+        if text.starts_with("$name:") || text.contains("\n$name:") || text.contains("\"$name\"") || text.contains("'$name'") { return true }
+    }
+    false
+}
+
+/// `text` is JSON or YAML.
+pub fn read_openapi(text: str) -> Option<Tree> {
+    if !says_openapi(text) { return .None }
+    let d = Tree.of(if text.trim_start().starts_with("{") { text.clone() } else { yaml_json(text, true)? })?
+    if d.text_in(TREE_ROOT, "openapi").is_empty() && d.text_in(TREE_ROOT, "swagger").is_empty() { return .None }
+    .Some(d)
+}
+
+priv fn Tour.is_true(t: Tour, n: u64, key: str) -> bool { t.d.text_in(n, key) == "true" }
+
+priv fn Tour.count(mut t: Tour, text: str) {
+    for i in 0..t.tally.len() { if t.tally[i].0 == text { t.tally[i].1 += 1; return } }
+    t.tally.push((text.clone(), 1, t.now.clone()))
+}
+
+priv fn Tour.add_var(mut t: Tour, name: str, value: str) {
+    for v in t.vars { if v.name == name { return } }
+    t.vars.push(Pair { name: name.clone(), value: value.clone() })
+}
+
+/// The part that `ref` names, such as `#/components/schemas/User`.
+priv fn Tour.part_at(t: Tour, ref: str) -> Option<u64> {
+    let at = TREE_ROOT
+    for step in ref[2..ref.len()].clone().split("/") {
+        let name = ""
+        std.enc.push_percent_decode_lossy(mut name, step)
+        name = name.replace("~1", "/").replace("~0", "~")
+        let index: Option<u64> = if t.d.is_list(at) { try std.num.parse_u64(name) } else { .None }
+        at = (if index is .Some(i) { t.at(at, i) } else { t.d.get(at, name) })?
+    }
+    .Some(at)
+}
+
+/// What is in a list. Something else has nothing in it.
+priv fn Tour.items(t: Tour, n: u64) -> Vec<u64> { if t.d.is_list(n) { t.d.kids(n) } else { [] } }
+
+/// Item `i` of a list.
+priv fn Tour.at(t: Tour, n: u64, i: u64) -> Option<u64> {
+    let all = t.items(n)
+    if i < all.len() { .Some(all[i]) } else { .None }
+}
+
+/// The part itself where only its `$ref` stands. Notes what was passed on the way in `inside`.
+/// Gives nothing for one that is somewhere else, isn't there or is already being made.
+priv fn Tour.follow(mut t: Tour, n: u64) -> Option<u64> {
+    let at = n
+    for _ in 0..20u64 {
+        let ref = t.d.text_in(at, "$$ref")
+        if ref.is_empty() { return .Some(at) }
+        if t.inside.contains(ref) { return .None }
+        if !ref.starts_with("#/") { t.count("parts of it are in another file or on the web, which this app doesn't read"); return .None }
+        let next = t.part_at(ref)
+        if next is .None { t.count("it uses $ref, which isn't in the file"); return .None }
+        t.inside.push(ref)
+        at = next?
+    }
+    .None
+}
+
+/// The same for a part that isn't a schema.
+priv fn Tour.real(mut t: Tour, n: u64) -> Option<u64> {
+    let got = t.follow(n)
+    t.inside = []
+    got
+}
+
+priv fn Tour.leave(mut t: Tour, depth: u64) { while t.inside.len() > depth { let _: Option<str> = try t.inside.pop() } }
+
+pub fn import_openapi(move d: Tree, taken: Vec<str>) -> Imported {
+    let out = Imported { roots: taken.clone() }
+    let t = Tour { old: d.get(TREE_ROOT, "swagger") is .Some(_), d: move d }
+    let title = if t.d.get(TREE_ROOT, "info") is .Some(info) { t.d.text_in(info, "title") } else { "" }
+    let folder = add_root(if title.trim().is_empty() { "API" } else { title }, mut out)
+    let base = t.servers()
+    if t.d.get(TREE_ROOT, "paths") is .Some(paths) {
+        for f in t.d.kids(paths) {
+            t.now = t.d.name(f)
+            let .Some(item) = t.real(f) else { continue }
+            for m in t.d.kids(item) {
+                let method = ""
+                for known in METHODS { if t.d.name(m) == low(known) { method = known.clone() } }
+                if t.d.name(m) == "trace" { t.now = "TRACE ${t.d.name(f)}"; t.count("this kind of request was left out") }
+                if method.is_empty() { continue }
+                t.now = "$method ${t.d.name(f)}"
+                let .Some(op) = t.real(m) else { continue }
+                let name = t.d.text_in(op, "summary").trim().lines()
+                let title = if name.is_empty() { t.d.text_in(op, "operationId") } else { name[0].clone() }
+                let tag = if t.d.get(op, "tags") is .Some(tags) && t.at(tags, 0) is .Some(first) { t.d.plain(first) } else { "" }
+                let path = free_in(out, if tag.is_empty() { folder.clone() } else { below(folder, tag) }, if title.trim().is_empty() { "$method ${strip_slash(t.d.name(f))}" } else { title })
+                t.now = path.clone()
+                let r = t.operation(item, op, method, t.d.name(f), base)
+                for was in disarm(mut r) { t.count("choose the file to send again, under Body. It was $was") }
+                for name in left_in("${r.url}\n${r.headers}") { t.add_var(name, "") }
+                out.list.push(Saved { name: path, request: r })
+            }
+        }
+    }
+    if t.d.get(TREE_ROOT, "webhooks") is .Some(hooks) && !t.d.kids(hooks).is_empty() { out.notes.push("The webhooks were left out, because the API sends them") }
+    if !base.contains("://") { out.notes.push("The file doesn't say where the API is. Put its address in baseUrl under Variables, such as https://api.example.com$base") }
+    let open: Vec<str> = []
+    for v in t.vars { if v.value.is_empty() && !v.off && v.name != "baseUrl" { open.push(v.name.clone()) } }
+    if !open.is_empty() {
+        let some = std.text.join(open.slice(0, std.num.min(open.len(), 12)), ", ")
+        out.notes.push("Fill in under Variables, in the $folder folder: $some${if open.len() > 12 { " and ${open.len() - 12} more" } else { "" }}")
+    }
+    for (text, n, first) in t.tally { out.notes.push(if n == 1 { "$first: $text" } else { "$first and ${n - 1} more: $text" }) }
+    out.vars.push((folder, t.vars.clone()))
+    out
+}
+
+/// Where the API is, as a value of the folder. The other addresses it has are kept as lines that are off.
+priv fn Tour.servers(mut t: Tour, ) -> str {
+    let all: Vec<str> = []
+    let more: Vec<Pair> = []
+    if t.old {
+        let host = t.d.text_in(TREE_ROOT, "host").trim().clone()
+        let scheme = "https"
+        if t.d.get(TREE_ROOT, "schemes") is .Some(list) && t.at(list, 0) is .Some(first) {
+            scheme = t.d.plain(first)
+            for s in t.items(list) { if t.d.plain(s) == "https" { scheme = "https" } }
+        }
+        all.push("${if host.is_empty() { "" } else { "$scheme://$host" }}${t.d.text_in(TREE_ROOT, "basePath")}")
+    } else if t.d.get(TREE_ROOT, "servers") is .Some(list) {
+        for s in t.items(list) { all.push(t.server_url(s, mut more)) }
+    }
+    let base = if all.is_empty() { "" } else { without_slash(all[0]) }
+    t.vars.push(Pair { name: "baseUrl", value: base.clone() })
+    for i in 1..all.len() { t.vars.push(Pair { name: "baseUrl", value: without_slash(all[i]), off: true }) }
+    for v in more { t.add_var(v.name, v.value) }
+    base
+}
+
+priv fn strip_slash(path: str) -> str { if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() } }
+
+priv fn without_slash(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == 47 { end -= 1 }
+    url[0..end].clone()
+}
+
+priv fn Tour.server_url(t: Tour, server: u64, mut vars: Vec<Pair>) -> str {
+    let url = with_names(t.d.text_in(server, "url").trim())
+    if t.d.get(server, "variables") is .Some(all) {
+        for v in t.d.kids(all) { vars.push(Pair { name: t.d.name(v), value: t.d.text_in(v, "default") }) }
+    }
+    url
+}
+
+/// `/users/{id}` as `/users/{{id}}`.
+priv fn with_names(path: str) -> str { path.replace("{", "{{").replace("}", "}}") }
+
+priv fn Tour.operation(mut t: Tour, item: u64, op: u64, method: str, path: str, base: str) -> Request {
+    let r = Request { method: method.clone() }
+    let own: Option<str> = .None
+    for n in [item, op] {
+        if t.d.get(n, "servers") is .Some(list) && t.at(list, 0) is .Some(s) {
+            let more: Vec<Pair> = []
+            own = .Some(without_slash(t.server_url(s, mut more)))
+            for v in more { t.add_var(v.name, v.value) }
+        }
+    }
+    r.url = "${own ?? "{{baseUrl}}"}${with_names(path)}"
+    let signed = t.sign_api(op, base, mut r)
+    // The ones of the operation come first, and count more than the ones of its path.
+    let seen: Vec<str> = []
+    let form: Vec<str> = []
+    let form_off: Vec<str> = []
+    let kind = t.old_kind(op)
+    for n in [op, item] {
+        let .Some(list) = t.d.get(n, "parameters") else { continue }
+        for one in t.d.kids(list) {
+            let .Some(p) = t.real(one) else { continue }
+            let name = t.d.text_in(p, "name")
+            let place = t.d.text_in(p, "in")
+            if name.is_empty() || seen.contains("$place $name") { continue }
+            seen.push("$place $name")
+            let needed = t.is_true(p, "required")
+            match place {
+                "path" => { let value = t.values_of(p); if !value.is_empty() { t.add_var(name, value[0]) } }
+                "query" => {
+                    let values = t.values_of(p)
+                    if values.is_empty() { values = [if needed { "{{$name}}" } else { "" }] }
+                    for value in values {
+                        let piece = "${escaped(name)}=${escaped(value)}"
+                        if needed { r.url.push(if r.url.contains("?") { "&" } else { "?" }); r.url.push(piece) } else { add_line(mut r, "$OFF_QUERY$piece") }
+                    }
+                }
+                "header" => {
+                    // These come from the body and the sign-in.
+                    if same_name(name, "content-type") || same_name(name, "accept") || (signed && same_name(name, "authorization")) { continue }
+                    let values = t.values_of(p)
+                    add_header(mut r, name, if !values.is_empty() { values[0].clone() } else if needed { "{{$name}}" } else { "" }, !needed)
+                }
+                "cookie" => t.count("its cookie $name was left out. Add it as a Cookie header")
+                "body" => if t.d.get(p, "schema") is .Some(s) { t.media(kind, p, .Some(s), mut r) }
+                "formData" => {
+                    let file = t.d.text_in(p, "type") == "file"
+                    let values = t.values_of(p)
+                    t.form_row(name, if values.is_empty() { "" } else { values[0].clone() }, file, needed, kind == PARTS_TYPE, mut form, mut form_off)
+                }
+                _ => {}
+            }
+        }
+    }
+    if !form.is_empty() || !form_off.is_empty() { put_form(mut r, kind == PARTS_TYPE, form, form_off) }
+    if t.d.get(op, "requestBody") is .Some(b) && t.real(b) is .Some(b) && t.d.get(b, "content") is .Some(kinds) {
+        let best: Option<(str, u64)> = .None
+        for f in t.d.kids(kinds) {
+            let score = kind_score(low(t.d.name(f)))
+            if best is .Some((_, s)) && s <= score { continue }
+            best = .Some((t.d.name(f), score))
+        }
+        if best is .Some((name, _)) && t.d.get(kinds, name) is .Some(m) { t.media(name, m, t.d.get(m, "schema"), mut r) }
+    }
+    r
+}
+
+/// Which kind of body to make if there is a choice. The lowest wins.
+priv fn kind_score(kind: str) -> u64 {
+    if kind.contains("json") || kind == "*/*" { return if kind.starts_with("application/json") { 0 } else { 1 } }
+    if kind.starts_with(FORM_TYPE) { return 2 }
+    if kind.starts_with(PARTS_TYPE) { return 3 }
+    if kind.starts_with("text/") || kind.contains("xml") { 4 } else { 5 }
+}
+
+/// What Swagger 2 says that a body is.
+priv fn Tour.old_kind(t: Tour, op: u64) -> str {
+    if !t.old { return "" }
+    let best = ""
+    for one in t.items(t.d.get(op, "consumes") ?? (t.d.get(TREE_ROOT, "consumes") ?? op)) {
+        let kind = t.d.plain(one)
+        if best.is_empty() || kind_score(low(kind)) < kind_score(low(best)) { best = kind }
+    }
+    // A form can only have a file in parts.
+    if t.d.get(op, "parameters") is .Some(all) {
+        for p in t.items(all) {
+            if t.d.text_in(p, "in") != "formData" { continue }
+            if t.d.text_in(p, "type") == "file" { return PARTS_TYPE }
+            if !best.starts_with(PARTS_TYPE) { best = FORM_TYPE }
+        }
+    }
+    if best.is_empty() { "application/json" } else { best }
+}
+
+priv fn add_line(mut r: Request, line: str) {
+    if !r.headers.is_empty() { r.headers.push("\n") }
+    r.headers.push(line)
+}
+
+/// Sets a body of the type `kind`. `m` can have an example of it.
+priv fn Tour.media(mut t: Tour, kind: str, m: u64, schema: Option<u64>, mut r: Request) {
+    let given = t.example_in(m)
+    let score = kind_score(low(kind))
+    t.steps = 0
+    if score < 2 {
+        let text = ""
+        if given is .Some(e) {
+            text = t.d.json(e)
+            // Some write the example as a text with JSON in it.
+            let inside = t.d.plain(e)
+            if inside.trim().starts_with("{") || inside.trim().starts_with("[") { text = inside }
+        } else if schema is .Some(s) { t.make(s, 0, mut text) }
+        r.body = std.json.format_pretty(text) catch { _ => text.clone() }
+        if !r.body.is_empty() { add_header(mut r, "Content-Type", if kind.contains("*") { "application/json" } else { kind.clone() }, false) }
+        return
+    }
+    if score < 4 {
+        let on: Vec<str> = []
+        let off: Vec<str> = []
+        if schema is .Some(s) { let done: Vec<str> = []; t.form(s, given, "", score == 3, 0, mut done, mut on, mut off) }
+        put_form(mut r, score == 3, on, off)
+        return
+    }
+    if score == 4 {
+        if given is .Some(e) { r.body = t.d.plain(e) }
+        if r.body.is_empty() { t.count("its $kind body has no example, so it is empty") }
+    } else {
+        r.body = "< "
+        t.count("choose the file to send, under Body")
+    }
+    add_header(mut r, "Content-Type", if kind.contains("*") { "application/octet-stream" } else { kind.clone() }, false)
+}
+
+priv fn put_form(mut r: Request, parts: bool, on: Vec<str>, off: Vec<str>) {
+    r.headers = with_type(r.headers, if parts { PARTS_TYPE } else { FORM_TYPE })
+    let table: Table = if parts { .Parts } else { .Form }
+    r = r.with_pieces(table, on, off)
+}
+
+priv fn Tour.form_row(mut t: Tour, name: str, value: str, file: bool, needed: bool, parts: bool, mut on: Vec<str>, mut off: Vec<str>) {
+    let row = Row { name: name.clone(), value: if file { "" } else { value.clone() }, file: file && parts }
+    if row.file && needed { t.count("choose the file for $name, under Body") }
+    let piece = piece_of(row, if parts { .Parts } else { .Form })
+    if needed { on.push(piece) } else { off.push(piece) }
+}
+
+/// The rows of a form. The ones that don't have to be there are off, unless an example has them.
+priv fn Tour.form(mut t: Tour, schema: u64, given: Option<u64>, inside: str, parts: bool, deep: u64, mut done: Vec<str>, mut on: Vec<str>, mut off: Vec<str>) {
+    t.steps += 1
+    if t.steps > STEPS_MAX || deep > DEEP_MAX { return }
+    let depth = t.inside.len()
+    if t.follow(schema) is .Some(s) {
+        for list in ["allOf", "oneOf", "anyOf"] {
+            if t.d.get(s, list) is .Some(all) { for one in t.items(all) { t.form(one, given, inside, parts, deep + 1, mut done, mut on, mut off); if list != "allOf" { break } } }
+        }
+        if t.d.get(s, "properties") is .Some(all) {
+            for f in t.d.kids(all) {
+                let key = t.d.name(f)
+                let name = if inside.is_empty() { key.clone() } else { "$inside[$key]" }
+                if done.contains(name) { continue }
+                done.push(name.clone())
+                let before = t.inside.len()
+                if t.follow(f) is .Some(p) && !t.is_true(p, "readOnly") {
+                    let example: Option<u64> = if given is .Some(g) { t.d.get(g, key) } else { .None }
+                    let needed = t.needs(s, key) || example is .Some(_)
+                    let kind = t.kind_of(p, 0)
+                    if kind == "object" && needed && !parts { t.form(p, example, name, parts, deep + 1, mut done, mut on, mut off) } else {
+                        let value = if example is .Some(e) { if t.d.is_object(e) || t.d.is_list(e) { t.d.json(e) } else { t.d.plain(e) } } else { "" }
+                        if value.is_empty() && (needed || kind != "object") {
+                            let list = t.values_of(p)
+                            if !list.is_empty() { value = list[0].clone() } else if needed && kind == "object" { t.make(p, deep + 1, mut value) }
+                        }
+                        t.form_row(name, value, t.d.text_in(p, "format") == "binary" || t.d.get(p, "contentMediaType") is .Some(_), needed, parts, mut on, mut off)
+                    }
+                }
+                t.leave(before)
+            }
+        }
+    }
+    t.leave(depth)
+}
+
+priv fn Tour.needs(t: Tour, schema: u64, key: str) -> bool {
+    let .Some(list) = t.d.get(schema, "required") else { return false }
+    for one in t.items(list) { if t.d.plain(one) == key { return true } }
+    false
+}
+
+/// The example that stands beside a schema, or in it.
+priv fn Tour.example_in(mut t: Tour, n: u64) -> Option<u64> {
+    if t.d.get(n, "example") is .Some(e) { return .Some(e) }
+    let .Some(all) = t.d.get(n, "examples") else { return .None }
+    // A schema has a list of them, and other parts have names for them.
+    if t.d.is_list(all) { return t.at(all, 0) }
+    let named = t.d.kids(all)
+    if named.is_empty() { return .None }
+    let one = t.real(named[0])?
+    if t.d.get(one, "externalValue") is .Some(_) { t.count("its example is in another file or on the web, which this app doesn't read") }
+    t.d.get(one, "value")
+}
+
+/// The value that a schema names, without making one up.
+priv fn Tour.known_value(mut t: Tour, s: u64) -> Option<u64> {
+    if t.d.get(s, "example") is .Some(e) { return .Some(e) }
+    if t.d.get(s, "examples") is .Some(all) && t.at(all, 0) is .Some(e) { return .Some(e) }
+    for key in ["const", "default"] { if t.d.get(s, key) is .Some(e) && t.d.json(e) != "null" { return .Some(e) } }
+    if t.d.get(s, "enum") is .Some(all) { return t.at(all, 0) }
+    .None
+}
+
+/// The values that a parameter says it can have. A list has one for each row.
+priv fn Tour.values_of(mut t: Tour, p: u64) -> Vec<str> {
+    let depth = t.inside.len()
+    let out: Vec<str> = []
+    let found = t.example_in(p)
+    let at = t.d.get(p, "schema") ?? p
+    // Something hard to write is described as JSON.
+    if t.d.get(p, "content") is .Some(kinds) { for f in t.d.kids(kinds) { found = t.example_in(f); break } }
+    if found is .None && t.follow(at) is .Some(s) {
+        found = t.known_value(s)
+        if found is .None { for list in ["allOf", "oneOf", "anyOf"] { if found is .None && t.d.get(s, list) is .Some(all) && t.at(all, 0) is .Some(one) && t.follow(one) is .Some(one) { found = t.known_value(one) } } }
+        if found is .None && t.d.get(s, "items") is .Some(i) && t.follow(i) is .Some(i) { found = t.known_value(i) }
+    }
+    t.leave(depth)
+    let .Some(v) = found else { return out }
+    if t.d.is_object(v) { return [t.d.json(v)] }
+    if !t.d.is_list(v) { let text = t.d.plain(v); return if text.is_empty() { [] } else { [text] } }
+    for one in t.items(v) { let text = t.d.plain(one); if !text.is_empty() { out.push(text) } }
+    // Without this, each one is a row of its own.
+    let apart = if t.old { t.d.text_in(p, "collectionFormat") == "multi" } else { t.d.text_in(p, "explode") != "false" }
+    if apart || out.is_empty() { out } else { [std.text.join(out, ",")] }
+}
+
+/// The type of a schema. If it has more than one, the first that isn't null.
+priv fn Tour.kind_of(mut t: Tour, s: u64, deep: u64) -> str {
+    if t.d.get(s, "type") is .Some(k) {
+        if !t.d.is_list(k) { return t.d.plain(k) }
+        for one in t.items(k) { if t.d.plain(one) != "null" { return t.d.plain(one) } }
+    }
+    if t.d.get(s, "properties") is .Some(_) || t.d.get(s, "additionalProperties") is .Some(_) { return "object" }
+    if t.d.get(s, "items") is .Some(_) { return "array" }
+    let out = ""
+    if deep > DEEP_MAX { return out }
+    for list in ["allOf", "oneOf", "anyOf"] {
+        let .Some(all) = t.d.get(s, list) else { continue }
+        for one in t.items(all) {
+            t.steps += 1
+            if !out.is_empty() || t.steps > STEPS_MAX { return out }
+            let depth = t.inside.len()
+            if t.follow(one) is .Some(one) { let kind = t.kind_of(one, deep + 1); if kind != "null" { out = kind } }
+            t.leave(depth)
+        }
+    }
+    out
+}
+
+/// Writes a value that fits a schema, as JSON.
+priv fn Tour.make(mut t: Tour, schema: u64, deep: u64, mut out: str) {
+    t.steps += 1
+    let depth = t.inside.len()
+    let got = t.follow(schema)
+    if got is .Some(s) && t.steps <= STEPS_MAX { t.make_from(s, deep, mut out) } else { out.push("null") }
+    t.leave(depth)
+}
+
+priv fn Tour.make_from(mut t: Tour, s: u64, deep: u64, mut out: str) {
+    if t.known_value(s) is .Some(e) { out.push(t.d.json(e)); return }
+    let kind = t.kind_of(s, 0)
+    match kind {
+        "object" => {
+            out.push("{")
+            let done: Vec<str> = []
+            if deep < DEEP_MAX { t.members(s, deep, mut done, mut out) }
+            out.push("}")
+        }
+        "array" if t.d.get(s, "items") is .Some(_) || (t.d.get(s, "allOf") is .None && t.d.get(s, "oneOf") is .None && t.d.get(s, "anyOf") is .None) => {
+            out.push("[")
+            if deep < DEEP_MAX && t.d.get(s, "items") is .Some(i) && !t.is_inside(i) { t.make(i, deep + 1, mut out) }
+            out.push("]")
+        }
+        _ => {
+            for list in ["allOf", "oneOf", "anyOf"] {
+                let .Some(all) = t.d.get(s, list) else { continue }
+                if deep >= DEEP_MAX { break }
+                for one in t.items(all) {
+                    if t.d.text_in(one, "type") != "null" && !t.is_inside(one) { t.make(one, deep + 1, mut out); return }
+                }
+            }
+            out.push(match kind {
+                "string" => match t.d.text_in(s, "format") {
+                    "date-time" => "\"2026-01-01T00:00:00Z\""
+                    "date" => "\"2026-01-01\""
+                    "uuid" => "\"00000000-0000-0000-0000-000000000000\""
+                    "email" => "\"user@example.com\""
+                    "uri" | "url" => "\"https://example.com\""
+                    "byte" | "binary" | "password" => "\"\""
+                    _ => "\"string\""
+                }
+                "integer" | "number" => { let least = t.d.text_in(s, "minimum"); if least.is_empty() { "0" } else { least } }
+                "boolean" => "true"
+                _ => "null"
+            })
+        }
+    }
+}
+
+/// Whether a schema is one that is being made right now.
+priv fn Tour.is_inside(t: Tour, s: u64) -> bool { t.inside.contains(t.d.text_in(s, "$$ref")) }
+
+/// Writes the members of an object, also the ones that it takes over from other schemas.
+priv fn Tour.members(mut t: Tour, s: u64, deep: u64, mut done: Vec<str>, mut out: str) {
+    t.steps += 1
+    if t.steps > STEPS_MAX { return }
+    if t.d.get(s, "properties") is .Some(all) {
+        for f in t.d.kids(all) {
+            let key = t.d.name(f)
+            if done.contains(key) || t.is_inside(f) || ((out.len() > MADE_MAX || t.steps > STEPS_MAX) && !t.needs(s, key)) { continue }
+            let depth = t.inside.len()
+            // The server fills these in.
+            let hidden = if t.follow(f) is .Some(p) { t.is_true(p, "readOnly") } else { true }
+            t.leave(depth)
+            if hidden { continue }
+            if !done.is_empty() { out.push(",") }
+            done.push(key.clone())
+            out.push("${json_text(key)}:")
+            t.make(f, deep + 1, mut out)
+        }
+    }
+    for list in ["allOf", "oneOf", "anyOf"] {
+        let .Some(all) = t.d.get(s, list) else { continue }
+        for one in t.items(all) {
+            if t.d.text_in(one, "type") == "null" { continue }
+            let depth = t.inside.len()
+            if deep < DEEP_MAX && t.follow(one) is .Some(one) { t.members(one, deep + 1, mut done, mut out) }
+            t.leave(depth)
+            if list != "allOf" { break }
+        }
+    }
+}
+
+/// Adds the first sign-in that works here. What is secret becomes a `{{name}}` for the user to fill in.
+priv fn Tour.sign_api(mut t: Tour, op: u64, base: str, mut r: Request) -> bool {
+    let .Some(list) = (if t.d.get(op, "security") is .None { t.d.get(TREE_ROOT, "security") } else { t.d.get(op, "security") }) else { return false }
+    let all: Option<u64> = if t.old { t.d.get(TREE_ROOT, "securityDefinitions") } else if t.d.get(TREE_ROOT, "components") is .Some(c) { t.d.get(c, "securitySchemes") } else { .None }
+    let .Some(all) = all else { return false }
+    // One that this app can do by itself comes before one that needs a token from somewhere else.
+    for by_hand in [false, true] {
+        for ask in t.items(list) {
+            let fits = !t.d.kids(ask).is_empty()
+            for f in t.d.kids(ask) {
+                let kind = if t.d.get(all, t.d.name(f)) is .Some(s) && t.real(s) is .Some(s) { t.sign_kind(s) } else { "" }
+                if kind.is_empty() || (kind == "token" && !by_hand) { fits = false }
+            }
+            if !fits { continue }
+            for f in t.d.kids(ask) { if t.d.get(all, t.d.name(f)) is .Some(s) && t.real(s) is .Some(s) { t.sign_one(s, t.d.name(f), f, base, mut r) } }
+            return true
+        }
+    }
+    for ask in t.items(list) { if t.d.kids(ask).is_empty() { return false } }
+    if !t.items(list).is_empty() { t.count("its sign-in isn't supported") }
+    false
+}
+
+/// How this app signs in with a scheme. `token` means that the user has to get a token first.
+priv fn Tour.sign_kind(t: Tour, s: u64) -> str {
+    match t.d.text_in(s, "type") {
+        "basic" => "basic"
+        "http" => match low(t.d.text_in(s, "scheme")) { "basic" => "basic", "digest" => "digest", "bearer" => "bearer", _ => "" }
+        "apiKey" => "apiKey"
+        "oauth2" => if t.flow_of(s) is .Some(_) { "oauth2" } else { "token" }
+        "openIdConnect" => "token"
+        _ => ""
+    }
+}
+
+/// The way of OAuth 2.0 that this app can do, under the name it has here.
+priv fn Tour.flow_of(t: Tour, s: u64) -> Option<(str, u64)> {
+    for (theirs, ours) in [("authorizationCode", "authorization_code"), ("accessCode", "authorization_code"), ("clientCredentials", "client_credentials"), ("application", "client_credentials"), ("password", "password")] {
+        if t.d.text_in(s, "flow") == theirs { return .Some((ours.clone(), s)) }
+        if t.d.get(s, "flows") is .Some(all) && t.d.get(all, theirs) is .Some(f) { return .Some((ours.clone(), f)) }
+    }
+    .None
+}
+
+priv fn Tour.sign_one(mut t: Tour, s: u64, key: str, scopes: u64, base: str, mut r: Request) {
+    let both: Vec<Pair> = [Pair { name: "username", value: "{{authUsername}}" }, Pair { name: "password", value: "{{authPassword}}" }]
+    match t.sign_kind(s) {
+        "basic" => r.headers = with_sign_in(r.headers, .Basic, both)
+        "digest" => r.headers = with_sign_in(r.headers, .Digest, both)
+        "bearer" => r.headers = with_sign_in(r.headers, .Bearer, [Pair { name: "token", value: "{{bearerToken}}" }])
+        "token" => {
+            r.headers = with_sign_in(r.headers, .Bearer, [Pair { name: "token", value: "{{bearerToken}}" }])
+            t.count("this app can't do its kind of sign-in. Get a token from the service and put it in bearerToken")
+        }
+        "apiKey" => {
+            let name = t.d.text_in(s, "name")
+            let value = "{{${key.replace("{", "").replace("}", "").replace("=", "")}}}"
+            match t.d.text_in(s, "in") {
+                "query" => { r.url.push(if r.url.contains("?") { "&" } else { "?" }); r.url.push("${escaped(name)}=${escaped(value)}") }
+                "cookie" => add_header(mut r, "Cookie", "$name=$value", false)
+                _ => add_header(mut r, name, value, false)
+            }
+        }
+        _ => {
+            let .Some((grant, f)) = t.flow_of(s) else { return }
+            let all: Vec<Pair> = [Pair { name: "grant", value: grant.clone() }, Pair { name: "token_url", value: full_url(t.d.text_in(f, "tokenUrl"), base) }]
+            if grant == "authorization_code" { all.push(Pair { name: "auth_url", value: full_url(t.d.text_in(f, "authorizationUrl"), base) }) }
+            all.push(Pair { name: "client_id", value: "{{clientId}}" })
+            all.push(Pair { name: "client_secret", value: "{{clientSecret}}" })
+            let want: Vec<str> = []
+            for one in t.items(scopes) { want.push(t.d.plain(one)) }
+            if !want.is_empty() { all.push(Pair { name: "scope", value: std.text.join(want, " ") }) }
+            if grant == "password" { for p in both { all.push(p.clone()) } }
+            r.headers = with_sign_in(r.headers, .OAuth, all)
+            if grant == "authorization_code" { t.count("to sign in, allow $CALLBACK as a callback at the sign-in service") }
+        }
+    }
+}
+
+/// An address that can be written without its server.
+priv fn full_url(url: str, base: str) -> str {
+    let host = base.find("://") ?? base.len()
+    if !url.starts_with("/") || host == base.len() { return url.replace("\n", "") }
+    "${base[0..(base.find_from("/", host + 3) ?? base.len())]}$url".replace("\n", "")
+}

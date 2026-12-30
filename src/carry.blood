@@ -1,0 +1,123 @@
+/// Values that go from one reply into the next request. A request says what to save in lines among its headers,
+/// `# @set token = data.token` for a value in a JSON reply and `# @set tag = header ETag` for one of its headers.
+/// They are often secrets, so they are only kept in memory.
+namespace transfuse
+
+priv const SET: str = "# @set "
+/// In front of a value that came from a server, and of one from a data file. Both are filled in last and as they
+/// are, so a server that answers `{{password}}` doesn't get the password.
+priv const FROM_REPLY: str = "\u{1}"
+priv const FROM_ROW: str = "\u{2}"
+
+@derive(Eq)
+pub struct Rule { name: str = "", from: str = "" }
+
+/// The values that are saved now, for one environment, and what was wrong with the last reply.
+pub struct Carry {
+    env: str = "", vals: Map<str, str> = Map.new<str, str>(), miss: Vec<str> = []
+    /// How the checks went, and whether one of them says that the status is right.
+    checks: Vec<Judged> = [], expected: bool = false
+}
+
+/// The rules, as they were typed.
+pub fn rules_in(headers: str) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for line in headers.lines() {
+        if !line.starts_with(SET) { continue }
+        let rest = line[SET.len()..line.len()].clone()
+        let eq = rest.find("=") ?? rest.len()
+        let name = rest[0..eq].clone()
+        let from_ = rest[std.num.min(eq + 1, rest.len())..rest.len()].clone()
+        if name.ends_with(" ") { name = name[0..name.len() - 1].clone() }
+        if from_.starts_with(" ") { from_ = from_[1..from_.len()].clone() }
+        out.push(Rule { name, from: from_ })
+    }
+    out
+}
+
+/// The headers with another rule at `i`, or without that one. One place after the last is a new rule.
+pub fn with_rule(headers: str, i: u64, rule: Option<Rule>) -> str {
+    let out: Vec<str> = []
+    let new = ""
+    if rule is .Some(r) { new = "$SET${r.name.replace("=", "")} = ${r.from}".replace("\r", "").replace("\n", "") }
+    let at: u64 = 0
+    for line in headers.lines() {
+        if !line.starts_with(SET) { out.push(line.clone()); continue }
+        if at != i { out.push(line.clone()) } else if !new.is_empty() { out.push(new.clone()) }
+        at += 1
+    }
+    if i >= at && !new.is_empty() { out.push(new) }
+    std.text.join(out, "\n")
+}
+
+/// The request without rules, for one that comes from someone else. Its rules could change where other requests go.
+fn without_rules(r: Request) -> Request {
+    let out: Vec<str> = []
+    for line in r.headers.lines() { if !line.starts_with(SET) { out.push(line.clone()) } }
+    // A line break in an address would become a header in the file.
+    Request { url: r.url.replace("\r", "").replace("\n", ""), headers: std.text.join(out, "\n"), ..r.clone() }
+}
+
+/// Forgets the values of another environment, so a token for one server doesn't go to another.
+pub fn Carry.under(mut c: Carry, env: str) {
+    if c.env != env { c.vals = Map.new<str, str>() }
+    c.env = env.clone()
+}
+
+/// Saves what the rules find in a reply. A value that isn't there loses its old one, so that isn't sent by mistake.
+pub fn Carry.take(mut c: Carry, rules: Vec<Rule>, r: Reply) {
+    c.miss = []
+    let well = went_well(r.status)
+    let read: Option<std.json.Value> = .None
+    for rule in rules { if well && header_of(rule.from) is .None && read is .None { read = try std.json.decode_value_bytes(r.body, 200) } }
+    for rule in rules {
+        let (name, from_) = (rule.name.trim().clone(), rule.from.trim().clone())
+        if name.is_empty() && from_.is_empty() { continue }
+        let _ = c.vals.remove(name)
+        if !well { continue }
+        let got: Option<str> = .None
+        if header_of(from_) is .Some(header) { got = .Some(r.header(header)) } else if read is .Some(v) { got = dig(v, from_) }
+        let value = got ?? ""
+        if name.is_empty() { c.miss.push("The value from $from_ wasn't saved. It has no name.") }
+        else if from_.is_empty() { c.miss.push("{{$name}} wasn't saved. Say where it is in the reply.") }
+        else if value.is_empty() { c.miss.push("{{$name}} wasn't saved. ${if read is .None && header_of(from_) is .None { "The reply isn't JSON." } else { "The reply has no value at $from_." }}") }
+        else { c.vals.insert(name, "$FROM_REPLY$value") }
+    }
+}
+
+/// The header's name in `header ETag`.
+priv fn header_of(from_: str) -> Option<str> {
+    let t = from_.trim().clone()
+    if t.len() > 7 && same_name(t[0..7], "header ") { .Some(t[7..t.len()].trim().clone()) } else { .None }
+}
+
+/// The value at a path such as `users[0].id`, as text.
+priv fn dig(v: std.json.Value, path: str) -> Option<str> {
+    if path.is_empty() { return if v.is_null() { .None } else if v.as_str() is .Some(text) { .Some(text) } else { .Some(v.encode()) } }
+    if path.starts_with("[") {
+        let end = path.find("]") ?? 0
+        if end == 0 { return .None }
+        let i: Option<u64> = try std.num.parse_u64(path[1..end].trim())
+        let rest = after_dot(path, end + 1)
+        return if v.at_view(i?) is .Some(item) { dig(item, rest) } else { .None }
+    }
+    let end = std.num.min(path.find(".") ?? path.len(), path.find("[") ?? path.len())
+    let rest = after_dot(path, end)
+    if v.get_view(path[0..end].trim()) is .Some(item) { dig(item, rest) } else { .None }
+}
+
+/// The path from `at` on, without the dot it starts with.
+priv fn after_dot(path: str, at: u64) -> str {
+    let from_ = if at < path.len() && path.byte(at) == 46 { at + 1 } else { at }
+    path[from_..path.len()].clone()
+}
+
+/// Whether a value is filled in last and as it is.
+priv fn is_late(value: str) -> bool { value.starts_with(FROM_REPLY) || value.starts_with(FROM_ROW) }
+
+/// The values without the ones that came from a server. It could otherwise name any file on this computer.
+priv fn for_paths(vars: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for name in vars.keys() { if vars.lookup(name) is .Some(value) && !value.starts_with(FROM_REPLY) { out.insert(name.clone(), value) } }
+    out
+}

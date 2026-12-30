@@ -1,0 +1,62 @@
+/// Dark, light or like the system. The choice is one word in a file beside the saved requests.
+namespace transfuse
+
+@derive(Copy, Eq)
+pub enum Theme { System, Light, Dark }
+
+pub const THEMES: [str; 3] = ["System", "Light", "Dark"]
+priv const THEME: str = ".theme"
+
+pub fn theme_at(i: u64) -> Theme { match i { 1 => .Light, 2 => .Dark, _ => .System } }
+
+pub fn Theme.at(t: Theme) -> u64 { match t { .System => 0, .Light => 1, .Dark => 2 } }
+
+pub fn theme_in(folder: str) -> Theme needs { std.sys.Fs } {
+    let text = (read_text(std.path.join(folder, THEME)) ?? "").trim().clone()
+    for i in 0..THEMES.len() { if THEMES[i] == text { return theme_at(i) } }
+    .System
+}
+
+/// Says whether that worked.
+pub fn keep_theme(folder: str, t: Theme) -> bool needs { std.sys.Fs } {
+    let done: Option<()> = try replace_file(std.path.join(folder, THEME), "${THEMES[t.at()]}\n")
+    done is .Some(_)
+}
+
+/// Reads what a Linux desktop says, such as `(<<uint32 2>>,)`. 1 is dark and 2 is light. 0 is no
+/// preference, which GNOME gives for its light style.
+pub fn says_light(text: str) -> bool { text.contains("uint32 2") || text.contains("uint32 0") }
+
+/// How large everything in the window is, in percent. With more than 140, the window has to be larger than it is at first.
+pub const ZOOMS: [u64; 6] = [80, 90, 100, 110, 125, 140]
+/// How large the text of requests and replies is, in tenths of a point.
+pub const TEXTS: [u64; 5] = [110, 125, 140, 160, 180]
+priv const VIEW: str = ".view"
+
+@derive(Copy, Eq)
+pub struct Sizes { zoom: u64 = 100, text: u64 = 125 }
+
+/// The next size up or down in a list, or the same one at its end.
+pub fn step(list: [u64], now: u64, up: bool) -> u64 {
+    let out = now
+    for n in list {
+        if up && n > now { return n }
+        if !up && n < now { out = n }
+    }
+    out
+}
+
+pub fn sizes_in(folder: str) -> Sizes needs { std.sys.Fs } {
+    let s = Sizes {}
+    for line in (read_text(std.path.join(folder, VIEW)) ?? "").lines() {
+        for n in ZOOMS { if line.trim() == "zoom $n" { s.zoom = n } }
+        for n in TEXTS { if line.trim() == "text $n" { s.text = n } }
+    }
+    s
+}
+
+/// Says whether that worked.
+pub fn keep_sizes(folder: str, s: Sizes) -> bool needs { std.sys.Fs } {
+    let done: Option<()> = try replace_file(std.path.join(folder, VIEW), "zoom ${s.zoom}\ntext ${s.text}\n")
+    done is .Some(_)
+}

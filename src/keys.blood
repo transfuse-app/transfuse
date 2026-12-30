@@ -1,0 +1,33 @@
+/// The certificates that Windows keeps for the app. Curl can't sign with the key of a `.p12` file there, only with one
+/// that Windows has. So a certificate goes into a store of its own, called Transfuse, just before curl starts.
+namespace transfuse
+
+pub extern service Keys {
+    /// Puts the certificate of a `.p12` file in the store, if it isn't there, and gives its fingerprint.
+    fn load(path: [u8], pass: [u8], mut print: [u8]) -> i32 = "transfuse_keys_load"
+    /// Empties the store, with the keys. What is still in the settings comes back when it is used.
+    fn clear() = "transfuse_keys_clear"
+}
+
+/// Stands for a certificate in what `route_config` gives on Windows. Curl takes the line for a comment.
+const TO_LOAD: str = "# certificate "
+
+/// Curl's settings, with where Windows has the certificate. Or why it can't be used.
+pub fn with_key(way: str) -> Result<str, str> needs { Keys } {
+    let out = ""
+    for line in way.lines() {
+        if !line.starts_with(TO_LOAD) { out.push("$line\n"); continue }
+        let one: Option<Cert> = try std.json.decode<Cert>(line[TO_LOAD.len()..line.len()])
+        let .Some(c) = one else { return .Err("Not sent. The certificate in Settings can't be read.") }
+        let print: Vec<u8> = []
+        for _ in 0..40 { print.push(0) }
+        match Keys.load(std.bytes.of_str(c.file), std.bytes.of_str(c.pass), mut print) {
+            0 => setting(mut out, "cert", "CurrentUser\\Transfuse\\${std.text.from_utf8_lossy(print)}")
+            1 => return .Err("Not sent. The passphrase for ${c.file} in Settings isn't right.")
+            2 => return .Err("Not sent. ${c.file} isn't a certificate file that Windows can read.")
+            3 => return .Err("Not sent. ${c.file} has no key in it.")
+            _ => return .Err("Not sent. Windows couldn't keep the certificate of ${c.file}.")
+        }
+    }
+    .Ok(out)
+}

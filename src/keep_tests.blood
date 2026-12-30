@@ -1,0 +1,58 @@
+namespace transfuse
+
+priv fn at(name: str, text: str) -> Kept { Kept { name: name.clone(), data: std.bytes.of_str(text) } }
+
+test "a backup has the requests, the variables and the settings, and no secrets of a sign-in" {
+    provide { std.sys.MemFs } {
+        for (name, text) in [("Shop/Ünï/List.http", "GET a.test\n"), ("Top.http", "GET b.test\n"), ("Local.env", "a=1\n"), ("Shop/variables.env", "b=2\n"), (".theme", "Dark\n"), (".history", "x")
+            (".tokens", "secret"), (".cookies", "secret"), (".git/x.http", "no"), ("cat.png", "no"), ("Old.zip", "no"), (".Top.http.part", "no")] { replace_file("/box/$name", text)? }
+        let list = kept_in("/box")?
+        assert list.len() == 6 && requests_in(list) == 2
+        let .Some(z) = zip(list) else { assert false; return }
+        assert unzip_kept(z) == Result<Vec<Kept>, str>.Ok(list.clone())
+        for k in list { assert !std.text.from_utf8_lossy(k.data).contains("secret") }
+
+        // Restoring replaces what is different, brings back what is gone, and leaves the rest.
+        std.sys.Fs.remove("/box/Shop/Ünï/List.http")?
+        replace_file("/box/Top.http", "GET changed.test\n")?
+        replace_file("/box/New.http", "GET new.test\n")?
+        assert replaced_by("/box", list) == 1
+        put_back("/box", list)?
+        assert read_text("/box/Shop/Ünï/List.http") == .Some("GET a.test\n") && read_text("/box/Top.http") == .Some("GET b.test\n") && read_text("/box/New.http") == .Some("GET new.test\n")
+        assert replaced_by("/box", list) == 0
+    }
+}
+
+test "a backup can't write outside the folder or bring in other files" {
+    let bad = ["../a.http", "/a.http", "x/../../a.http", "x//a.http", "x\\..\\a.http", "C:/a.http", ".ssh/a.http", "a.sh", ".tokens", ".cookies", "x/.proxy", "./a.http", "a\n.http"]
+    let list: Vec<Kept> = [at("Good.http", "GET a.test\n")]
+    for name in bad { list.push(at(name, "x")) }
+    let .Some(z) = zip(list) else { assert false; return }
+    assert unzip_kept(z) == Result<Vec<Kept>, str>.Ok([at("Good.http", "GET a.test\n")])
+}
+
+test "a damaged backup and another zip are refused" {
+    let .Some(z) = zip([at("A.http", "GET a.test\n")]) else { assert false; return }
+    let i: u64 = 0
+    // The first letter of the address.
+    while !(z[i] == 97 && z[i + 1] == 46 && z[i + 2] == 116) { i += 1 }
+    z[i] = 98
+    assert unzip_kept(z) is .Err(why) && why.contains("damaged")
+    assert unzip_kept(std.bytes.of_str("hello")) is .Err(why) && why.contains("isn't a backup")
+    assert unzip_kept([]) is .Err(_)
+}
+
+test "a backup is named after the time" {
+    assert backup_name("Transfuse backup", 1_798_652_465) == "Transfuse backup 2026-12-30 17.41.05.zip"
+}
+
+test "sizes go up and down in steps, and are kept" {
+    assert step(ZOOMS, 100, true) == 110 && step(ZOOMS, 100, false) == 90 && step(ZOOMS, 140, true) == 140 && step(ZOOMS, 80, false) == 80
+    provide { std.sys.MemFs } {
+        assert sizes_in("/box") == Sizes {}
+        assert keep_sizes("/box", Sizes { zoom: 125, text: 160 }) && sizes_in("/box") == Sizes { zoom: 125, text: 160 }
+        // A size that isn't one of ours could make the window useless.
+        replace_file("/box/.view", "zoom 9000\ntext 1\n")?
+        assert sizes_in("/box") == Sizes {}
+    }
+}

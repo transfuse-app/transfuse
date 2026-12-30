@@ -1,0 +1,45 @@
+/// Saving a reply as a file.
+namespace transfuse
+
+/// A name to save a reply as: the last part of the address, with an ending that fits its type.
+pub fn reply_name(url: str, kind: str) -> str {
+    let start = url.find("://") ?? 0
+    if start > 0 { start += 3 }
+    let end = url.len()
+    for stop in ["?", "#"] { end = std.num.min(end, url.find_from(stop, start) ?? end) }
+    let name = ""
+    let parts = url[start..end].clone().split("/")
+    // The first one is the server.
+    for i in 1..parts.len() {
+        if parts[i].is_empty() { continue }
+        let plain = ""
+        std.enc.push_percent_decode_lossy(mut plain, parts[i])
+        let clean = file_name(plain)
+        if !clean.is_empty() { name = clean }
+    }
+    if name.is_empty() { name = "reply" }
+    if has_ending(name) { name } else { "$name${ending_for(kind)}" }
+}
+
+/// Whether a name ends like `.json`. `v1.2` doesn't.
+priv fn has_ending(name: str) -> bool {
+    let dot = name.len()
+    for i in 0..name.len() { if name.byte(i) == 46 { dot = i } }
+    if dot == 0 || dot + 1 >= name.len() || name.len() - dot > 6 { return false }
+    let letter = false
+    for i in dot + 1..name.len() {
+        let b = lower(name.byte(i))
+        if b >= 97 && b <= 122 { letter = true } else if b < 48 || b > 57 { return false }
+    }
+    letter
+}
+
+priv fn ending_for(kind: str) -> str {
+    let kind = low(kind[0..kind.find(";") ?? kind.len()]).trim().clone()
+    for (type_, ending) in [
+        ("text/html", ".html"), ("text/csv", ".csv"), ("text/css", ".css"), ("text/markdown", ".md"), ("application/pdf", ".pdf"), ("application/zip", ".zip"), ("application/gzip", ".gz")
+        ("image/png", ".png"), ("image/jpeg", ".jpg"), ("image/gif", ".gif"), ("image/webp", ".webp"), ("image/svg+xml", ".svg"), ("audio/mpeg", ".mp3"), ("video/mp4", ".mp4")
+        ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"), ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx")
+    ] { if kind == type_ { return ending.clone() } }
+    if kind.ends_with("json") { ".json" } else if kind.ends_with("xml") { ".xml" } else if kind.ends_with("javascript") { ".js" } else if kind.starts_with("text/") { ".txt" } else { ".bin" }
+}

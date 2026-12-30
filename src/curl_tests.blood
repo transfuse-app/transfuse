@@ -1,0 +1,53 @@
+namespace transfuse
+
+priv fn read(text: str) -> Request { if from_curl(text) is .Some((r, _)) { r } else { Request { method: "NONE" } } }
+
+test "curl commands from browsers and docs become requests" {
+    let r = read("$ curl 'https://a.test/x?y=1' \\\n  -H 'accept: */*' \\\n  -b 'a=1; b=2' \\\r\n  --data-raw $'{\"a\":\"it\\'s \\u00e9 \\ud83d\\ude00\\n\"}' --compressed | jq .")
+    assert r == Request { method: "POST", url: "https://a.test/x?y=1", headers: "accept: */*\nCookie: a=1; b=2\nContent-Type: application/json", body: "{\"a\":\"it's é 😀\n\"}" }
+    // The address field turns the ends of lines into spaces.
+    assert read("curl -sSLXPUT a.test/b \\   -H \"X: \\\"q\\\" \\d\" \\  -d a=1 -d 'b=2 3'") == Request { method: "PUT", url: "http://a.test/b", headers: "X: \"q\" \\d\nContent-Type: application/x-www-form-urlencoded", body: "a=1&b=2 3" }
+    assert read("curl ^\"https://a.test/?q=1^&b=2^\" ^\r\n  -H ^\"X: y^\" ^\r\n  --data-raw ^\"^{^\\^\"a^\\^\":1^}^\"") == Request { method: "POST", url: "https://a.test/?q=1&b=2", headers: "X: y\nContent-Type: application/json", body: "{\"a\":1}" }
+    assert read("curl -G https://a.test/s#h --data-urlencode 'q=a b' -d n=1").url == "https://a.test/s?q=a%20b&n=1#h"
+    assert read("curl https://a.test/?a=1&b=2 -I") == Request { method: "HEAD", url: "https://a.test/?a=1&b=2" }
+    assert read("curl -o out.txt -w '%{http_code}' -u ann:p:w https://a.test").headers == "Authorization: Basic ann:p:w"
+    assert read("curl --digest -uann:pw https://a.test").headers == "Authorization: Digest ann:pw"
+    assert from_curl("curl -s") is .None && from_curl("curly a.test") is .None && from_curl("curl 'a.test") is .Some(_) && from_curl("curl \\") is .None && from_curl("curl a.test -H") is .Some(_)
+}
+
+test "curl --json supplies Accept unless a header overrides it" {
+    let r = read("curl --json '{}' https://a.test")
+    assert r == Request { method: "POST", url: "https://a.test", headers: "Content-Type: application/json\nAccept: application/json", body: "{}" }
+    assert read(r.to_curl()) == r
+    assert read("curl -H 'aCcEpT: text/plain' --json '{}' a.test").headers == "aCcEpT: text/plain\nContent-Type: application/json"
+    assert read("curl --json '{}' -H 'Accept:' a.test").headers == "Content-Type: application/json"
+    assert read("curl --json '{}' -H 'Accept;' a.test").headers == "Accept: \nContent-Type: application/json"
+    assert read("curl --json '{}' -H 'Content-Type: application/problem+json' a.test").headers == "Content-Type: application/problem+json\nAccept: application/json"
+    assert read("curl -d '{}' a.test").headers == "Content-Type: application/json"
+}
+
+test "a pasted command can't pick a file" {
+    let .Some((r, notes)) = from_curl("curl a.test -F name=Ada -F 'pic=@/etc/passwd;type=image/png' -F 'n=\"a;b\";type=x' --form-string 's=@x' -k") else { assert false; return }
+    assert r == Request { method: "POST", url: "http://a.test", headers: "Content-Type: multipart/form-data", body: "name=Ada\npic=@\nn=a;b\ns=\"@x\"" }
+    assert notes.len() == 2 && notes[0].contains("/etc/passwd") && notes[1].contains("--insecure")
+    for text in ["curl a.test -d @/x", "curl a.test --data-binary @/x", "curl a.test -T /x"] {
+        let .Some((r, notes)) = from_curl(text) else { assert false; return }
+        assert r.body == "< " && notes.len() == 1
+    }
+}
+
+test "a copied command gives the same request back" {
+    let all: Vec<Request> = [
+        Request { url: "https://a.test/x?y=[1]&z=it's", headers: "A: b 'c'" }
+        Request { method: "POST", url: "https://a.test", headers: "Content-Type: application/json", body: "{\"a\": \"\\n $$x `é` '\"}\n" }
+        Request { method: "DELETE", url: "https://a.test" }
+        Request { method: "POST", url: "https://a.test" }
+        Request { method: "HEAD", url: "https://a.test" }
+        Request { url: "https://a.test", headers: "Authorization: Digest ann:p'w" }
+        Request { url: "https://a.test", headers: "Authorization: AWS key=k secret=s region=r service=v" }
+    ]
+    for r in all { let back = read(r.to_curl()); assert back == r }
+    assert Request { url: "a.test" }.to_curl() == "curl 'https://a.test'"
+    let r = Request { method: "PUT", url: "a.test", headers: "Content-Type: multipart/form-data", parts: [Row { name: "a", value: "@b" }, Row { name: "f", value: "/a \"b", file: true }] }
+    assert r.to_curl() == "curl -X PUT 'https://a.test' \\\n  --form-string 'a=@b' \\\n  -F 'f=@\"/a \\\"b\"'"
+}
